@@ -1,0 +1,529 @@
+"""发布程序的隔离自检入口：A股盯盘.exe --self-test <报告路径>。"""
+import ctypes
+import hashlib
+import json
+import struct
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from contextlib import ExitStack
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from app_paths import bundled_formula_paths, resource_path
+from engine import CHINA, atomic_json, china_now
+from daily import DailyAlertGate, DailyBar, DailySnapshot
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def check_embedded_icon(executable, icon_path):
+    """核对 EXE 内嵌图标像素资源，而不是只检查运行时 ICO 文件是否存在。"""
+    from ctypes import wintypes as w
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    signatures = {
+        "LoadLibraryExW": ([w.LPCWSTR, w.HANDLE, w.DWORD], w.HMODULE),
+        "FreeLibrary": ([w.HMODULE], w.BOOL),
+        "FindResourceW": ([w.HMODULE, ctypes.c_void_p, ctypes.c_void_p], w.HANDLE),
+        "LoadResource": ([w.HMODULE, w.HANDLE], w.HANDLE),
+        "LockResource": ([w.HANDLE], ctypes.c_void_p),
+        "SizeofResource": ([w.HMODULE, w.HANDLE], w.DWORD),
+    }
+    for name, (arguments, result) in signatures.items():
+        function = getattr(kernel, name)
+        function.argtypes, function.restype = arguments, result
+    module = kernel.LoadLibraryExW(str(executable), None, 0x22)  # 仅以数据资源映射，不执行 EXE。
+    if not module:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        def read(identity, kind):
+            resource = kernel.FindResourceW(module, identity, kind)
+            require(bool(resource), f"EXE 缺少图标资源 {kind}/{identity}")
+            pointer = kernel.LockResource(kernel.LoadResource(module, resource))
+            require(bool(pointer), "EXE 图标资源读取失败")
+            return ctypes.string_at(pointer, kernel.SizeofResource(module, resource))
+
+        group = read(1, 14)  # RT_GROUP_ICON
+        count = struct.unpack_from("<H", group, 4)[0]
+        actual = [read(struct.unpack_from("<H", group, 6 + index * 14 + 12)[0], 3) for index in range(count)]
+        ico = Path(icon_path).read_bytes()
+        expected = []
+        for index in range(struct.unpack_from("<H", ico, 4)[0]):
+            size, offset = struct.unpack_from("<II", ico, 6 + index * 16 + 8)
+            expected.append(ico[offset:offset + size])
+        require(bool(actual) and sorted(actual) == sorted(expected), "EXE 内嵌图标与指定图标不一致")
+    finally:
+        kernel.FreeLibrary(module)
+
+
+def run_self_test(report_path):
+    import tkinter as tk
+    from app import App, DEFAULTS, default_quote_workers
+    from stock_table import STOCK_ROW_HEIGHT
+
+    report = {"success": False, "frozen": bool(getattr(sys, "frozen", False)),
+              "executable": sys.executable, "python": sys.version, "checks": {}}
+    root, app = None, None
+    try:
+        with tempfile.TemporaryDirectory(prefix="AShareWatch-check-") as temporary, ExitStack() as cleanup:
+            directory = Path(temporary)
+            today = china_now()
+            settings = directory / "settings"
+            atomic_json(settings / "settings.json", dict(DEFAULTS, stocks=[], data_source="tdx", tdx_dir="removed-path", tdx_auto_refresh=True, sound=False, native=False))
+            root = tk.Tk()
+            app = App(root, settings, auto_start=False)
+            cleanup.callback(app.close)
+            root.update()
+            require(app.formula is not None, "公式加载失败")
+            require(not app.formula_status_label.winfo_ismapped(), "已就绪信息未隐藏")
+            report["checks"]["ready_formula_information_hidden"] = True
+            require(app.signal_all_var.get() == 1 and app.history_all_var.get() == -1
+                    and not app.history_filter_vars["运行"].get(), "全选初始状态或运行记录默认筛选错误")
+            original_signals = list(app.config["signals"])
+            app.signal_all_check.invoke()
+            require(not app.config["signals"] and app.signal_all_var.get() == 0, "提醒信号未全部取消")
+            app.signal_all_check.invoke()
+            require(app.config["signals"] == original_signals and app.signal_all_var.get() == 1, "提醒信号未全选")
+            app.history_all_check.invoke()
+            require(app.history_all_var.get() == 1 and not app.config["history_hidden_types"], "记录类型未全选")
+            app.history_all_check.invoke()
+            require(app.history_all_var.get() == 0 and not app.history.get_children(), "记录类型未全部取消")
+            app.history_all_check.invoke()
+            app.history_filter_checks["运行"].invoke()
+            require(app.history_all_var.get() == -1 and app.config["history_hidden_types"] == ["运行"],
+                    "单个筛选未同步全选状态")
+            report["checks"]["select_all_alerts_and_record_types"] = True
+            report["formula_files"] = [str(path) for path in app.formula_paths + app.daily_paths]
+            report["formula_digest"] = app.formula.digest
+            require(all(path.is_file() for path in bundled_formula_paths()), "缺少内置公式")
+            report["checks"]["bundled_formulas"] = True
+            require(app.formula_paths + app.daily_paths == bundled_formula_paths(), "应用使用了外部公式")
+            report["formula_file_sha256"] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+                                              for path in app.formula_paths + app.daily_paths}
+            report["checks"]["bundled_formulas_only"] = True
+            report["tcl_library"] = root.tk.eval("info library")
+            require(app.config["data_source"] == "public" and "tdx_dir" not in app.config
+                    and not hasattr(app, "local_market") and not hasattr(app, "source_choice"),
+                    "旧本地模式未移除或迁移失败")
+            report["checks"]["public_only_and_legacy_settings_migration"] = True
+            require(resource_path("app.ico").is_file() and resource_path("app.png").is_file()
+                    and bool(app.notifier.icon_handle), "应用图标资源缺失或加载失败")
+            report["checks"]["custom_application_icon"] = True
+            require(root._app_icon_path.is_relative_to(settings / "icons")
+                    and root._app_icon_path.read_bytes() == resource_path("app.ico").read_bytes(), "固定图标缓存不完整")
+            identity = root._taskbar_identity
+            require(identity is not None and identity.read(3) == f"{root._app_icon_path},0"
+                    and identity.read(5) == "AShareWatch.Desktop", "任务栏未使用固定图标资源")
+            user = ctypes.windll.user32
+            from ctypes import wintypes
+            user.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user.SendMessageW.restype = ctypes.c_ssize_t
+            hwnd = user.GetParent(root.winfo_id()) or root.winfo_id()
+            require(bool(user.SendMessageW(hwnd, 0x7F, 0, 0)) and bool(user.SendMessageW(hwnd, 0x7F, 1, 0)),
+                    "主窗口大小图标未设置")
+            if report["frozen"]:
+                check_embedded_icon(sys.executable, resource_path("app.ico"))
+                require(str(Path(sys.executable)) in identity.read(2), "任务栏启动路径未跟随当前 EXE 更新")
+                report["checks"]["embedded_executable_icon"] = True
+            report["checks"]["stable_icon_cache_and_taskbar_identity"] = True
+            require(app.signal_checks["moneybag"].cget("text") == "分时买入"
+                    and "分时买入" in app.history_filter_checks, "分时买入信号名称未更新")
+            report["checks"]["renamed_intraday_buy_signal"] = True
+            require(app.signal_checks["dealer"].cget("text") == "分时低吸"
+                    and "分时低吸" in app.history_filter_checks and "庄" not in app.history_filter_checks,
+                    "分时低吸信号名称未更新")
+            report["checks"]["renamed_intraday_dip_signal"] = True
+            require(app.notifier.added and root.winfo_width() == app.initial_size[0]
+                    and root.winfo_height() == app.initial_size[1], "初始窗口尺寸或常驻托盘不正确")
+            require(app.initial_size[0] == min(round(min(1120, max(800, root.winfo_screenwidth() - 80)) * 1.3), root.maxsize()[0])
+                    and app.initial_size[1] == min(round(min(810, max(540, root.winfo_screenheight() - 100)) * 1.3), root.maxsize()[1]),
+                    "默认窗口未增加 30% 或未限制在屏幕范围")
+            app.hide_to_tray()
+            root.update()
+            require(root.state() == "withdrawn" and not app.closing and app.notifier.added, "关闭窗口未隐藏到托盘")
+            app.notifier.user.PostMessageW(app.notifier.hwnd, app.notifier.CALLBACK, 1, 0x203)
+            deadline = time.monotonic() + 2
+            while root.state() != "normal" and time.monotonic() < deadline:
+                root.update()
+                time.sleep(0.01)
+            require(root.state() == "normal", "托盘双击未恢复窗口")
+            report["checks"]["larger_window_with_screen_limit_and_persistent_tray"] = True
+            app.setting_vars["interval"].set("1")
+            require(app.read_settings() and app.config["interval"] == 1, "不支持一秒轮询")
+            report["checks"]["one_second_interval"] = True
+            for checks in (app.signal_checks, app.history_filter_checks):
+                require(all(int(check.grid_info()["row"]) == index // 6
+                            and int(check.grid_info()["column"]) == index % 6
+                            for index, check in enumerate(checks.values())), "信号勾选项不是每行六个")
+            report["checks"]["six_columns_for_alerts_and_history_filters"] = True
+            require(len(app.tabs.tabs()) == 2 and app.tabs.select() == str(app.watch_tab)
+                    and app.stocks.winfo_ismapped() and not app.history.winfo_ismapped(), "默认页签不正确")
+            require(int(app.stocks.cget("height")) == 12, "股票表默认高度未翻倍")
+            old_height = app.stocks.winfo_height()
+            app.stock_resize.event_generate("<ButtonPress-1>", x=10, y=5, rooty=400)
+            app.stock_resize.event_generate("<B1-Motion>", x=10, y=5, rooty=400 + 2 * STOCK_ROW_HEIGHT)
+            app.stock_resize.event_generate("<ButtonRelease-1>", x=10, y=5, rooty=400 + 2 * STOCK_ROW_HEIGHT)
+            root.update()
+            require(app.stocks.winfo_height() == old_height + 2 * STOCK_ROW_HEIGHT, "股票表高度未调整")
+            saved_table = json.loads((settings / "settings.json").read_text(encoding="utf-8"))
+            require(saved_table["stock_rows"] == 14, "股票表高度未保存")
+            report["checks"]["two_tabs_default_watch_and_resizable_stock_table"] = True
+            app.tabs.select(app.records_tab)
+            root.update()
+            require(app.history.winfo_ismapped() and not app.stocks.winfo_ismapped(), "记录未放入独立页签")
+            window_width, window_height = root.winfo_width(), root.winfo_height()
+            root.geometry(f"{window_width}x{window_height - 100}")
+            root.update()
+            old_height = app.history_panel.winfo_height()
+            root.geometry(f"{window_width}x{window_height}")
+            root.update()
+            require(abs(app.history_panel.winfo_height() - old_height - 100) <= 2,
+                    "记录未填满记录页")
+            root.geometry(f"{window_width}x{window_height}")
+            root.update()
+            app.tabs.select(app.watch_tab)
+            root.update()
+            require(all(app.stocks.column(column, "width") == width for column, width in
+                        {"enabled": 100, "price": 140, "support": 140, "resistance": 140, "time": 250}.items()),
+                    "指定股票列未加宽一倍")
+            report["checks"]["records_tab_fill_and_wide_stock_columns"] = True
+            # 隔离自检也导入真实公开适配器，检查打包包含新模块；不访问外部服务。
+            from public_market import PublicMarket
+            from market_http import TencentGateway
+            from unittest.mock import patch
+            quote = [""] * 35
+            for index, value in {1: "公开适配自检", 2: "000628", 3: "10", 4: "10", 5: "9.8",
+                                 30: "20200103100130", 33: "11", 34: "9"}.items():
+                quote[index] = value
+            payload = {"code": 0, "data": {"sz000628": {"qt": {"sz000628": quote},
+                "m1": [["202001031000", "10", "10", "10", "10", "100"]],
+                "data": {"date": "20200103", "data": ["1000 10 100 100000"]}}}}
+            sample_time = datetime(2020, 1, 3, 10, 1, 30, tzinfo=CHINA)
+            with patch("public_market.china_now", return_value=sample_time):
+                public_snapshot = PublicMarket(TencentGateway(lambda url: payload)).fetch("000628")
+            require(public_snapshot.closes == [10] and public_snapshot.averages == [10], "公开分时适配失败")
+            require(resource_path("licenses/NOTICE.txt").is_file()
+                    and resource_path("licenses/a-stock-data-LICENSE.txt").is_file(), "行情适配来源许可缺失")
+            report["checks"]["public_m1_gateway_and_true_average"] = True
+            from copy import copy
+            from dataclasses import replace
+            probe = copy(app.formula)
+            probe.conditions = {"dealer": "FILTER(C<DYNAINFO(11),0)"}
+            sample = replace(public_snapshot, closes=[9, 10, 11], volumes=[100] * 3,
+                             averages=[8, 20, 10], minutes=["0958", "0959", "1000"])
+            require(probe.calculate(sample, 0.3)[0]["dealer"] == [1, 0, 0],
+                    "DYNAINFO(11) 仍按历史均价序列计算")
+            sample.averages[-1] = float("nan")
+            require(probe.calculate(sample, 0.3)[0]["dealer"] == [0, 0, 0],
+                    "最新真实均价缺失时未暂停分时低吸信号")
+            report["checks"]["dynainfo11_constant_and_missing_average_pause"] = True
+            board_sample = replace(public_snapshot, closes=[10, 10.001, 10.002], volumes=[100, 200, 300],
+                                   averages=[10, 10, 10], minutes=["0930", "0931", "0932"],
+                                   minute="0932", opens=[10] * 3, highs=[10, 10.001, 10.002], lows=[10] * 3)
+            board_values = app.formula.calculate(board_sample, .3)[0]
+            require(not board_values.errors and board_values["board_ignition"] == [0, 0, 1],
+                    "内置抓板起爆分时信号未正确计算")
+            require("board_ignition" in app.signal_vars and "起爆（分时）(抓板)" in app.history_filter_vars,
+                    "抓板起爆信号未接入提醒或记录筛选")
+            report["checks"]["bundled_board_intraday_signals"] = True
+            from baidu_market import BaiduMarket
+            stamp = lambda minute: str(int(sample_time.replace(minute=minute, second=0).timestamp()))
+            baidu_data = {"basicinfos": {"code": "000628", "exchange": "SZ", "name": "百度自检"},
+                "update": {"time": str(int(sample_time.timestamp()))}, "cur": {"price": "10.2"},
+                "pankouinfos": {"origin_pankou": {"preClose": "10", "high": "11", "low": "9"}},
+                "newMarketData": {"keys": ["timestamp", "price", "avgPrice", "volume"], "marketData": [
+                    {"date": "2020-01-03", "p": f"{stamp(0)},10,10,10000;{stamp(1)},10.1,10.05,5000;{stamp(2)},10.2,10.1,100"}]}}
+            baidu_payload = {"ResultCode": "0", "Result": [{"DisplayData": {"resultData": {"tplData": {
+                "cardName": "quotation_minute_ab", "result": baidu_data}}}}]}
+            def unavailable_tencent(url):
+                raise TimeoutError("模拟腾讯不可用")
+            market = PublicMarket(TencentGateway(unavailable_tencent), baidu=BaiduMarket(lambda url: baidu_payload))
+            with patch("baidu_market.china_now", return_value=sample_time):
+                fallback = market.fetch("000628")
+            require(fallback.minutes == ["1000", "1001"] and fallback.volumes == [100, 50]
+                    and fallback.averages[-1] == 10.05 and "百度财经" in fallback.source_detail
+                    and fallback.source == "public", "腾讯不可用时未正确回退百度财经")
+            report["checks"]["baidu_finance_fallback_completed_minutes_and_real_average"] = True
+            from stock_search import Stock
+            with patch("stock_search.public_search", side_effect=AssertionError("内置股票检索不应联网")):
+                for query, expected in (("300895", "sz300895"), ("GZMT", "sh600519"), ("gxfz", "sz000628")):
+                    results, _ = app.stock_search.search(query, "public")
+                    require(results and results[0].code == expected, "内置代码/首字母目录缺失")
+                app.code_var.set("300895")
+                require(app.stock_picker.results and app.stock_picker.results[0].code == "sz300895",
+                        "内置股票候选未立即显示")
+                app.code_var.set("")
+            report["checks"]["bundled_stock_catalog_and_immediate_lookup"] = True
+            app.stock_search.cached["sz000628"] = Stock("sz000628", "高新发展", "GXFZ")
+            results, _ = app.stock_search.search("gxfz", "public")
+            require(len(results) == 1 and results[0].code == "sz000628", "缓存拼音检索失败")
+            app.code_var.set(results[0].code)
+            app.pick_stock(results[0])
+            app.add_stock()
+            require(app.config["stocks"][0]["name"] == "高新发展", "股票添加或名称填入失败")
+            report["checks"]["offline_stock_search_and_add"] = True
+            app.render_snapshot(replace(public_snapshot, current=10.2), 9, 11)
+            require(app.stocks.set("sz000628", "opening") == "9.800"
+                    and app.stocks.set("sz000628", "change") == "+2.00%", "开盘价或昨收涨幅显示异常")
+            report["checks"]["opening_and_daily_change_columns"] = True
+            previous_tab = app.tabs.select()
+            app.tabs.select(app.watch_tab)
+            app.stocks.selection_remove(*app.stocks.selection())
+            for current, color in ((10.2, "#d93025"), (10, "#008542"), (9.8, "#008542")):
+                app.render_snapshot(replace(public_snapshot, current=current, previous=10), 9, 11)
+                root.update()
+                chart = app.stocks.sparkline_views["sz000628"]
+                require(chart.winfo_ismapped() and bool(chart.find_withtag("trace")), "分时简图未绘制")
+                require(app.stocks["columns"][2] == "sparkline" and app.stocks.bbox("sz000628")[3] == STOCK_ROW_HEIGHT,
+                        "分时简图列位置或股票行高度错误")
+                require(all(app.stocks.quote_labels[("sz000628", column)].cget("fg") == color
+                            for column in ("price", "change")), "价格和当日涨幅未按昨收着色")
+            with patch.object(app.radar, "open") as open_radar:
+                code_label = app.stocks.code_labels["sz000628"]
+                require(code_label.cget("fg") == "#000000", "股票代码未恢复黑色")
+                code_label.event_generate("<ButtonPress-1>", x=20, y=10, time=10000)
+                code_label.event_generate("<ButtonRelease-1>", x=20, y=10, time=10030)
+                root.update()
+                require(open_radar.call_count == 1 and open_radar.call_args.args == ("sz000628",),
+                        "单击股票代码未打开当前股票雷达")
+            app.tabs.select(previous_tab)
+            root.update()
+            report["checks"]["quote_cell_colors_and_single_click_code_radar"] = True
+            report["checks"]["taller_stock_rows_with_intraday_sparklines"] = True
+            with patch("app.os.cpu_count", return_value=32):
+                require(default_quote_workers() == 32, "行情线程数未使用 CPU 核心数")
+            with patch("app.os.cpu_count", return_value=None):
+                require(default_quote_workers() == 8, "CPU 核心数缺失时未回退为 8")
+            with patch("app.os.cpu_count", side_effect=OSError("模拟 CPU 查询失败")):
+                require(default_quote_workers() == 8, "CPU 核心数查询失败时未回退为 8")
+            report["checks"]["cpu_based_quote_workers_with_fallback_eight"] = True
+            with patch.object(app, "poll") as poll:
+                app.auto_start_timer = root.after_idle(app.start_automatically)
+                root.update()
+                require(app.running and poll.call_count == 1, "启动后未自动盯盘")
+                app.stop()
+                require(not app.running and app.auto_start_timer is None, "停止后自动启动未取消")
+            report["checks"]["automatic_monitoring_after_startup"] = True
+            minute_entered, daily_entered = threading.Event(), threading.Event()
+            workers = []
+
+            def minute_provider(code):
+                workers.append(threading.current_thread().name)
+                minute_entered.set()
+                require(daily_entered.wait(3), "单股日线被分时请求阻塞")
+                return public_snapshot
+
+            def daily_provider(code, *, include_amount=False, include_average=False):
+                workers.append(threading.current_thread().name)
+                daily_entered.set()
+                require(minute_entered.wait(3), "分钟请求未独立运行")
+                return DailySnapshot(code, "自检", [DailyBar(day, 10, 10, 10, 10, 100)
+                    for day in ("20200102", "20200103")], "20200103100100", "public", "自检日线", current_average=10)
+
+            from concurrent.futures import ThreadPoolExecutor
+            with patch("app.fetch_snapshot", side_effect=minute_provider), \
+                 patch.object(app.daily_provider, "get", side_effect=daily_provider), \
+                 patch("app.os.cpu_count", return_value=32), patch("app.ThreadPoolExecutor", wraps=ThreadPoolExecutor) as pools:
+                app.start()
+                deadline = time.monotonic() + 5
+                while app.busy and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(0.01)
+                require(not app.busy and "sz000628" in app.snapshots
+                        and any(name.startswith("minute-quote") for name in workers)
+                        and any(name.startswith("daily-quote") for name in workers), "多线程行情轮询失败")
+                app.stop()
+                require(len(pools.call_args_list) == 2
+                        and all(call.kwargs["max_workers"] == 1 for call in pools.call_args_list),
+                        "线程数未按启用股票数量限制")
+            report["checks"]["independent_minute_and_daily_worker_pools"] = True
+            check_time = today.replace(hour=10, minute=0, second=30)
+            # 工作日固定样本用于验证信号与日内去重，不产生真实股票预警。
+            check_time = check_time - timedelta(days=check_time.weekday())
+            bars = [DailyBar((check_time - timedelta(days=60 - i)).strftime("%Y%m%d"),
+                             10, 10, 10, 10, 100) for i in range(60)]
+            bars.append(DailyBar(check_time.strftime("%Y%m%d"), 10, 10.65, 10, 10.6, 100))
+            daily_snapshot = DailySnapshot("sz000628", "自检（模拟）", bars,
+                                           check_time.strftime("%Y%m%d%H%M%S"), "public", "模拟日线")
+            daily_signals = app.daily_formula.calculate(daily_snapshot)
+            require(all(daily_signals[key][-1] == 1 for key in ("golden_bull", "daily_entry")), "新增日线信号计算失败")
+            gate = DailyAlertGate({})
+            original_enabled = ["golden_bull", "daily_entry"]
+            daily_events = gate.process(daily_snapshot, daily_signals, original_enabled, check_time)
+            require(len(daily_events) == 2 and not gate.process(daily_snapshot, daily_signals, original_enabled, check_time),
+                    "日线信号或去重失败")
+            # Windows 恢复/重绘窗口可能晚于工作线程结果；检查前先完成页签映射。
+            app.tabs.select(app.watch_tab)
+            root.deiconify()
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                root.update()
+                if all(app.signal_checks[key].winfo_ismapped() for key in ("golden_bull", "daily_entry")):
+                    break
+                time.sleep(0.01)
+            require(app.signal_checks["golden_bull"].winfo_ismapped() and app.signal_checks["daily_entry"].winfo_ismapped(),
+                    f"新增日线勾选项不可见：window={root.state()} tab={app.tabs.select()}")
+            report["checks"]["daily_ohlc_signals_checkboxes_and_deduplication"] = True
+            require("low_buy" in app.signal_checks and app.daily_formula.uses_zxnh_approximation
+                    and "low_buy" not in app.daily_formula.unavailable
+                    and "AMOUNT" in daily_signals.errors.get("low_buy", ""), "低买近似指标或真实成交额保护异常")
+            low_bars = [DailyBar(bar.date, 10, 12, 8, 10, 100, 100000) for bar in bars]
+            low_bars[-1].opening = low_bars[-1].close = 8.5
+            low_snapshot = DailySnapshot("sz000628", "自检", low_bars, daily_snapshot.quote_time, "public", "模拟", current_average=8.5)
+            low_values = app.daily_formula.calculate(low_snapshot)
+            require(low_values["low_buy"][-1] == 1
+                    and not (set(low_values.errors) - set(app.daily_formula.unavailable)), "完整低买公式计算失败")
+            require(low_values.context["low_buy"]["zxnh_mode"] == "approximate", "未标明直线拟合近似")
+            report["checks"]["low_buy_with_zxnh_approximation_and_real_amount_guard"] = True
+            for key in ("batch_sell", "daily_escape"):
+                prices = ([10 + i * 0.1 for i in range(80)] + [22] if key == "batch_sell" else
+                          [10] * 100 + [10 + i * 0.2 for i in range(1, 31)] + [15.85])
+                spread = 0.01 if key == "batch_sell" else 0.2
+                new_bars = [DailyBar((check_time - timedelta(days=len(prices) - 1 - index)).strftime("%Y%m%d"),
+                    price, price + spread, price - spread, price, 100)
+                    for index, price in enumerate(prices)]
+                snapshot = DailySnapshot("sz000628", "新信号自检", new_bars, daily_snapshot.quote_time,
+                    "public", "模拟日线", current_average=15.7 if key == "daily_escape" else prices[-1])
+                values = app.daily_formula.calculate(snapshot)
+                require(values[key][-1] == 1 and key not in values.errors, f"{key} 信号计算失败")
+                require(key in app.signal_checks and app.signal_checks[key].winfo_ismapped(), "新增信号勾选不可见")
+                gate = DailyAlertGate({})
+                require(len(gate.process(snapshot, values, [key], check_time)) == 1
+                        and not gate.process(snapshot, values, [key], check_time), "新增信号每日去重失败")
+            report["checks"]["batch_sell_and_daily_escape_signals"] = True
+            breakthrough_bars = [DailyBar((check_time - timedelta(days=130 - i)).strftime("%Y%m%d"),
+                10, 10.2, 9.8, 10, 100) for i in range(130)]
+            breakthrough_bars.append(DailyBar(check_time.strftime("%Y%m%d"), 10.8, 11, 10.6, 10.8, 600))
+            breakthrough = DailySnapshot("sz000628", "突破自检", breakthrough_bars,
+                daily_snapshot.quote_time, "public", "模拟日线", current_average=10.8)
+            breakthrough_values = app.daily_formula.calculate(breakthrough)
+            new_keys = ["daily_ignition", "daily_unusual_entry", "daily_large_funds"]
+            require(all(breakthrough_values[key][-1] == 1 and key not in breakthrough_values.errors
+                        and app.signal_checks[key].winfo_ismapped() for key in new_keys), "突破新信号计算或勾选项异常")
+            gate = DailyAlertGate({})
+            require(len(gate.process(breakthrough, breakthrough_values, new_keys, check_time)) == 3
+                    and not DailyAlertGate(dict(gate.state)).process(breakthrough, breakthrough_values, new_keys, check_time),
+                    "突破新信号去重异常")
+            strong_prices = [10] * 130 + [9.8, 10, 11.5]
+            strong_bars = [DailyBar((check_time - timedelta(days=len(strong_prices) - 1 - i)).strftime("%Y%m%d"),
+                price, price + 0.2, price - 0.2, price, 600 if i == len(strong_prices) - 1 else 100)
+                for i, price in enumerate(strong_prices)]
+            strong = DailySnapshot("sz000628", "强势突破自检", strong_bars, daily_snapshot.quote_time,
+                "public", "模拟日线", current_average=11.5)
+            strong_values = app.daily_formula.calculate(strong)
+            require("daily_main_entry" not in app.daily_formula.unavailable
+                    and "daily_main_entry" not in strong_values.errors and strong_values["daily_main_entry"][-1] == 1
+                    and app.signal_checks["daily_main_entry"].cget("text") == "强势突破（日线）"
+                    and "强势突破（日线）" in app.history_filter_checks, "强势突破计算或显示名称异常")
+            gate = DailyAlertGate({})
+            require(len(gate.process(strong, strong_values, ["daily_main_entry"], check_time)) == 1
+                    and not DailyAlertGate(dict(gate.state)).process(strong, strong_values, ["daily_main_entry"], check_time),
+                    "强势突破每日去重异常")
+            report["checks"]["breakthrough_ignition_unusual_large_funds_signals"] = True
+            report["checks"]["strong_breakout_formula_name_and_deduplication"] = True
+            app.log("运行", "sz000628", "", "独立 EXE 日志恢复自检")
+            require(not app.history_filter_vars["运行"].get()
+                    and all(app.history.item(row, "values")[2] != "运行" for row in app.history.get_children()),
+                    "运行类型未默认隐藏")
+            app.history_filter_checks["运行"].invoke()
+            require(any(app.history.item(row, "values")[3] == "独立 EXE 日志恢复自检" for row in app.history.get_children()),
+                    "勾选运行后未显示历史记录")
+            app.history_filter_checks["运行"].invoke()
+            require(all(app.history.item(row, "values")[2] != "运行" for row in app.history.get_children()),
+                    "取消勾选后仍显示运行记录")
+            report["checks"]["signal_type_filter_and_hidden_runtime_default"] = True
+            require(any(row["detail"] == "独立 EXE 日志恢复自检" for row in app.history_store.load()),
+                    "运行记录未写入持久化日志")
+            from history_store import HistoryStore
+            reopened = HistoryStore(settings)
+            require(any(row["detail"] == "独立 EXE 日志恢复自检" for row in reopened.load()), "日志重新打开后丢失")
+            reopened.close()
+            report["checks"]["persistent_signal_and_runtime_history"] = True
+            app.log("提醒", "sh688172", "庄", "股票搜索自检", "芯片观察备注")
+            app.log("提醒", "sz000628", "庄", "其它股票记录自检", "高新发展")
+            for query in ("688172", "燕东微", "ydw", "观察备注"):
+                app.history_search_var.set(query)
+                app.history_search_button.invoke()
+                require(len(app.history.get_children()) == 1
+                        and "688172" in app.history.set(app.history.get_children()[0], "stock"),
+                        "记录股票代码、名称或首字母搜索失败")
+            app.history_filter_checks["分时低吸"].invoke()
+            require(not app.history.get_children(), "股票搜索与信号类型未联合筛选")
+            app.history_filter_checks["分时低吸"].invoke()
+            app.history_search_clear.invoke()
+            require(not app.history_stock_query and len(app.history.get_children()) >= 2,
+                    "清空股票搜索未恢复记录")
+            report["checks"]["history_stock_search_and_combined_signal_filter"] = True
+            event = {"code": "sz000628", "name": "打包自检（模拟）", "signal": "golden_bull",
+                     "change_percent": 1.25, "detail": "独立 EXE 的模拟弹窗测试。"}
+            app.config["native"] = True
+            app.notify([event])
+            require(not app.popups and app.notifier.added, "系统通知模式错误")
+            app.config["native"] = False
+            app.notify([event])
+            root.update()
+            require(bool(app.popups), "自定义弹窗未显示")
+            popup = app.popups[-1]
+            popup.geometry("600x350")
+            root.update()
+            app.notify([event])
+            root.update()
+            restored = app.popups[-1]
+            require((restored.winfo_width(), restored.winfo_height()) == (600, 350),
+                    "自定义弹窗尺寸未恢复")
+            report["checks"]["popup_and_windows_notification"] = True
+            if sys.platform == "win32":
+                from ctypes import wintypes
+                kernel = ctypes.windll.kernel32
+                kernel.GetModuleFileNameW.argtypes = [wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
+                kernel.GetModuleFileNameW.restype = wintypes.DWORD
+                buffer = ctypes.create_unicode_buffer(32768)
+                kernel.GetModuleFileNameW(sys.dllhandle, buffer, len(buffer))
+                report["python_dll"] = buffer.value
+            if report["frozen"]:
+                bundle = Path(sys._MEIPASS).resolve()
+                require(Path(report["python_dll"]).resolve().is_relative_to(bundle), "Python DLL 未从 EXE 内置目录加载")
+                require(Path(report["tcl_library"]).resolve().is_relative_to(bundle), "界面运行库未从 EXE 加载")
+                require(all(path.resolve().is_relative_to(bundle) for path in app.formula_paths + app.daily_paths),
+                        "隔离自检意外依赖了外部公式")
+                report["checks"]["embedded_python_and_tk"] = True
+            for key, width in {"code": 127, "opening": 188, "change": 165}.items():
+                app.stocks.column(key, width=width)
+            app.save_stock_widths()
+            saved_widths = dict(app.config["stock_column_widths"])
+            root.state("normal")
+            expected_size = (min(1120, root.maxsize()[0]), min(720, root.maxsize()[1]))
+            root.geometry(f"{expected_size[0]}x{expected_size[1]}")
+            root.update()
+            app.save_window_size()
+            app.close()
+            require(app.notifier.disposed and not app.notifier.added and app.notifier.hwnd is None,
+                    "退出后托盘资源未清理")
+            app, root = None, None
+            root = tk.Tk()
+            app = App(root, settings, auto_start=False)
+            cleanup.callback(app.close)
+            root.update()
+            require(all(app.stocks.column(key, "width") == width for key, width in saved_widths.items()),
+                    "重新打开后未恢复股票表列宽")
+            report["checks"]["stock_column_widths_restored_after_restart"] = True
+            require((root.winfo_width(), root.winfo_height()) == expected_size,
+                    "重新打开后未恢复窗口尺寸")
+            report["checks"]["window_size_restored_after_restart"] = True
+            app.close()
+            app, root = None, None
+        report["success"] = True
+    except Exception:
+        report["error"] = traceback.format_exc()
+    finally:
+        if app:
+            app.close()
+        elif root:
+            root.destroy()
+        atomic_json(report_path, report)
+    return 0 if report["success"] else 1

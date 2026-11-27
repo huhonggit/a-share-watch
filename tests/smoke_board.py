@@ -1,0 +1,90 @@
+"""实际 Tk 流程：版本迁移、每行六项、提醒、记录筛选及重启持久化。"""
+import copy
+import json
+import sys
+import tempfile
+import tkinter as tk
+from datetime import datetime
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app import App, DEFAULTS
+from engine import BOARD_SIGNALS, CHINA, atomic_json
+from smoke_sources import pump
+from test_board_formula import sample
+
+
+def smoke():
+    now = datetime(2026, 11, 25, 9, 33, 30, tzinfo=CHINA)
+    s = sample([10, 10.001, 10.002], [100, 200, 300])
+    s.quote_time = "20261125093330"
+    prefix = copy.deepcopy(s)
+    for field in ("closes", "volumes", "averages", "minutes", "opens", "highs", "lows"):
+        setattr(prefix, field, getattr(prefix, field)[:2])
+    prefix.minute = prefix.minutes[-1]
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory)
+        atomic_json(path / "settings.json", dict(DEFAULTS, settings_version=9, interval=3600,
+            signals=["moneybag"], native=False, sound=False,
+            history_hidden_types=["运行", "主力扫板", "突破（分时）(抓板)"],
+            stocks=[{"code": s.code, "name": "起爆测试", "enabled": True}]))
+        root = tk.Tk()
+        app = App(root, path, auto_start=False)
+        try:
+            root.update()
+            assert app.formula.board is not None and app.config["settings_version"] == 10
+            assert set(app.config["signals"]) == {"moneybag", *BOARD_SIGNALS}
+            assert "主力扫板" not in app.history_filter_vars
+            assert not app.history_filter_vars["主力扫板(抓板)"].get()
+            assert not app.history_filter_vars["突破(抓板)"].get()
+            assert "突破（分时）(抓板)" not in app.history_filter_vars
+            for key, label in BOARD_SIGNALS.items():
+                assert label.endswith("(抓板)")
+                assert app.signal_checks[key].cget("text") == label
+                assert label in app.history_filter_checks
+            assert not app.signal_vars["dealer"].get(), "升级不能改动原有信号的选择"
+            for widgets in (app.signal_checks, app.history_filter_checks):
+                slots = [widget.grid_info() for widget in widgets.values()]
+                assert max(int(slot["column"]) for slot in slots) == 5
+                assert all(sum(slot["row"] == row for slot in slots) <= 6 for row in {s["row"] for s in slots})
+            for key, variable in app.signal_vars.items():
+                variable.set(key == "board_ignition")
+            app.read_settings()
+            with patch("app.fetch_snapshot", return_value=prefix) as fetch, \
+                 patch("engine.china_now", return_value=now), patch("app.china_now", return_value=now):
+                app.start()
+                pump(root, lambda: not app.busy)
+                assert not app.popups
+                fetch.return_value = s
+                app.poll()
+                pump(root, lambda: not app.busy)
+                assert len(app.popups) == 1
+                rows = [row for row in app.history_store.load() if row.get("event")]
+                assert len(rows) == 1 and rows[0]["signal"] == "起爆（分时）(抓板)"
+                event = rows[0]["event"]
+                assert event["indicator"]["indicator_file"] == "抓板起爆分时.txt"
+                app.poll()
+                pump(root, lambda: not app.busy)
+                assert len(app.popups) == 1
+                app.history_filter_checks["起爆（分时）(抓板)"].invoke()
+                assert not any(app.history.set(i, "signal") == "起爆（分时）(抓板)" for i in app.history.get_children())
+                app.signal_checks["board_ignition"].invoke()
+                app.stop()
+        finally:
+            app.close()
+        root = tk.Tk()
+        app = App(root, path, auto_start=False)
+        try:
+            root.update()
+            assert not app.signal_vars["board_ignition"].get()
+            assert not app.history_filter_vars["起爆（分时）(抓板)"].get()
+            assert app.config["signals"] == [], "再次启动不能重新勾选已关闭的新信号"
+            assert any(row.get("event", {}).get("signal") == "board_ignition" for row in app.history_store.load())
+        finally:
+            app.close()
+    print("BOARD UI SMOKE PASSED: upgrade, six-column checkboxes, real calculation, popup, deduplication, history filter and restart")
+
+
+if __name__ == "__main__":
+    smoke()

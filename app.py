@@ -1,0 +1,1404 @@
+"""A 股盯盘桌面程序。运行：python app.py。"""
+from __future__ import annotations
+
+import copy
+import ctypes
+import json
+import math
+import os
+import queue
+import sqlite3
+import sys
+import threading
+import time
+import traceback
+import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
+from pathlib import Path
+from tkinter import ttk
+from ui_theme import (BG, WHITE, PRIMARY, TEXT, REGULAR, MUTED, LINE,
+                      SUCCESS, WARNING, DANGER, ElementCheckbutton, apply_theme, dialogs as messagebox)
+
+from engine import (AlertGate, BOARD_SIGNALS, Formula, SIGNALS, atomic_json, canonical_signal_label, china_now,
+                    fetch_snapshot, is_fresh, normalize_code, truth)
+from stock_picker import StockPicker
+from stock_table import STOCK_ROW_HEIGHT, StockTable
+from bordered_table import BorderedTreeview
+from radar import RadarLauncher
+from stock_search import StockSearch
+from app_paths import default_daily_formula_paths, default_formula_paths, persistent_icon_path, resource_path
+from daily import DAILY_SIGNALS, ZXNH_PERIOD, DailyAlertGate, DailyFormula, DailyProvider, daily_is_fresh
+from history_store import HistoryStore
+from windows_shell import TaskbarIdentity, WindowsTray, fit_initial_window, normalize_window_size
+
+DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "AShareWatch"
+STOCK_COLUMNS = (
+    ("code", "代码", 85), ("name", "股票 / 备注", 110), ("sparkline", "分时简图", 220), ("enabled", "监控", 100),
+    ("price", "价格", 140), ("opening", "开盘价", 140), ("change", "当日涨幅", 140),
+    ("support", "支撑", 140), ("resistance", "阻力", 140), ("time", "行情时间", 250),
+    ("status", "状态", 155), ("daily", "日线信号 / 数据日期", 230),
+)
+DEFAULTS = {
+    "settings_version": 10, "stocks": [], "signals": list(SIGNALS),
+    "data_source": "public",
+    "interval": 20, "cooldown": 180, "tolerance": 0.3, "duration": 12,
+    "sound": True, "native": True,
+    "stock_rows": 12,
+    "stock_column_widths": {},
+    "window_size": None,
+    "history_hidden_types": ["运行"],
+}
+
+
+def normalize_stock_widths(value):
+    if not isinstance(value, dict):
+        return {}
+    columns = {key for key, _, _ in STOCK_COLUMNS}
+    return {key: width for key, width in value.items()
+            if key in columns and type(width) is int and 45 <= width <= 10000}
+
+
+def load_json(path, default):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return copy.deepcopy(default)
+
+
+def datetime_display(timestamp):
+    return f"{timestamp[4:6]}-{timestamp[6:8]} {timestamp[8:10]}:{timestamp[10:12]}:{timestamp[12:]}"
+
+
+def poll_delay(interval, started, now=None):
+    """从上一轮开始时刻计算间隔；慢请求不并发补跑，也不再额外等待整个间隔。"""
+    now = time.monotonic() if now is None else now
+    return max(100, round((interval - (now - started)) * 1000))
+
+
+def default_quote_workers():
+    """使用系统报告的 CPU 逻辑核心数；无法识别时使用 8 个线程。"""
+    try:
+        cores = os.cpu_count()
+    except (OSError, NotImplementedError):
+        cores = None
+    return cores if cores is not None and cores > 0 else 8
+
+
+def apply_app_icon(root, data_dir=None):
+    root._app_icon_path = persistent_icon_path(data_dir)
+    root._app_icon = tk.PhotoImage(file=str(resource_path("app.png")))
+    root.iconphoto(True, root._app_icon)
+    if os.name == "nt":
+        root.iconbitmap(str(root._app_icon_path))
+        root.iconbitmap(default=str(root._app_icon_path))
+        try:
+            root._taskbar_identity = TaskbarIdentity(root, root._app_icon_path)
+        except OSError:
+            root._taskbar_identity = None
+
+
+def signal_change(price, previous):
+    if all(math.isfinite(value) and value > 0 for value in (price, previous)):
+        return (price / previous - 1) * 100
+    return None
+
+
+def notification_change(event):
+    change = event.get("change_percent")
+    if change is None:
+        return "涨幅 —", "flat"
+    if change == 0:
+        return "涨幅 0.00%", "flat"
+    return f"涨幅 {change:+.2f}%", "up" if change > 0 else "down"
+
+
+class App:
+    def __init__(self, root, data_dir=DATA_DIR, formula_paths=None, daily_paths=None, *, auto_start=True):
+        self.root, self.data_dir = root, Path(data_dir)
+        self.formula_paths = tuple(Path(p) for p in (formula_paths or default_formula_paths()))
+        self.daily_paths = tuple(Path(p) for p in (daily_paths or default_daily_formula_paths()))
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.config_path = self.data_dir / "settings.json"
+        self.state_path = self.data_dir / "state.json"
+        self.startup_errors = []
+        self.config = copy.deepcopy(DEFAULTS)
+        try:
+            config = load_json(self.config_path, {})
+            if not isinstance(config, dict):
+                raise ValueError("配置应为 JSON 对象")
+            self.config.update(config)
+            # 老版本未配置钱袋子，升级时仅补上新信号，保留原股票与其他勾选状态。
+            if config.get("settings_version", 1) < 2:
+                if isinstance(self.config["signals"], list) and "moneybag" not in self.config["signals"]:
+                    self.config["signals"].append("moneybag")
+            if config.get("settings_version", 1) < 4 and isinstance(self.config["signals"], list):
+                self.config["signals"].extend(key for key in DAILY_SIGNALS if key not in self.config["signals"])
+            if config.get("settings_version", 1) < 7 and isinstance(self.config["signals"], list):
+                if "low_buy" not in self.config["signals"]:
+                    self.config["signals"].append("low_buy")
+            if config.get("settings_version", 1) < 8 and isinstance(self.config["signals"], list):
+                self.config["signals"].extend(key for key in ("batch_sell", "daily_escape") if key not in self.config["signals"])
+            if config.get("settings_version", 1) < 9 and isinstance(self.config["signals"], list):
+                self.config["signals"].extend(key for key in
+                    ("daily_ignition", "daily_unusual_entry", "daily_main_entry", "daily_large_funds")
+                    if key not in self.config["signals"])
+            if config.get("settings_version", 1) < 10 and isinstance(self.config["signals"], list):
+                self.config["signals"].extend(key for key in BOARD_SIGNALS if key not in self.config["signals"])
+            self.config["settings_version"] = 10
+            self.config["data_source"] = "public"
+            self.config.pop("tdx_dir", None)
+            self.config.pop("tdx_auto_refresh", None)
+            self.config.pop("formula", None)
+            self.config.pop("history_height", None)
+            self.config["stock_column_widths"] = normalize_stock_widths(self.config.get("stock_column_widths"))
+            self.config["window_size"] = normalize_window_size(self.config.get("window_size"))
+            self.validate_config()
+            self.config["history_hidden_types"] = list(dict.fromkeys(map(canonical_signal_label, self.config["history_hidden_types"])))
+        except (ValueError, TypeError, KeyError) as error:
+            self.startup_errors.append(f"设置读取失败，使用默认值；原文件已保留：{error}")
+            self.config = copy.deepcopy(DEFAULTS)
+        try:
+            state = load_json(self.state_path, {})
+            if not isinstance(state, dict) or any(not isinstance(v, dict) or
+                    not isinstance(v.get("minute"), str) or not isinstance(v.get("last"), dict)
+                    for v in state.values()):
+                raise ValueError("去重状态格式错误")
+        except (ValueError, TypeError) as error:
+            state = {}
+            self.startup_errors.append(f"去重状态重建：{error}")
+        self.gate = AlertGate(state)
+        self.daily_gate = DailyAlertGate(self.gate.state)
+        self.daily_provider = DailyProvider()
+        self.daily_status = {}
+        self.poll_cancel = threading.Event()
+        self.poll_started = 0.0
+        self.messages = queue.Queue()
+        self.running, self.busy, self.generation = False, False, 0
+        self.timer = None
+        self.auto_start_timer = None
+        self.closing = False
+        self.formula = None
+        self.daily_formula = None
+        self.formula_stamp = None
+        self.popups = []
+        self.popup_timers = {}
+        self.snapshots = {}
+        self.stock_search = StockSearch(self.data_dir / "stock_catalog.json")
+        self.picked_name = ""
+        self.stock_height_drag = None
+        self.stock_width_drag = False
+        self.stock_width_timer = None
+        self.window_size_timer = None
+        self.window_maximized = bool(self.config["window_size"] and self.config["window_size"]["maximized"])
+        try:
+            self.history_store = HistoryStore(self.data_dir)
+            self.history_store.import_alerts()
+        except (OSError, sqlite3.Error) as error:
+            if hasattr(self, "history_store"):
+                self.history_store.close()
+            self.history_store = HistoryStore(self.data_dir, memory=True)
+            self.startup_errors.append(f"历史记录暂时无法保存，当前日志仅保存在内存：{error}")
+        self.history_cursor = None
+        self.history_times = {}
+        self.history_page_limit = 0
+        self.history_stock_query = ""
+        self.history_stock_codes = set()
+        self.history_search_timer = None
+        self.radar = RadarLauncher(root, self.data_dir, self.radar_error)
+        self.build_ui()
+        self.load_more_history()
+        self.notifier = WindowsTray(root, self.show_window, self.close, icon_path=root._app_icon_path)
+        self.load_formula()
+        self.refresh_stocks()
+        self.drain_timer = self.root.after(150, self.drain)
+        self.history_timer = self.root.after(60_000, self.prune_history)
+        self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
+        self.root.bind("<Control-Return>", lambda _: self.start())
+        self.root.bind("<Delete>", lambda _: self.remove_stock() if self.root.focus_get() == self.stocks else None)
+        for error in self.startup_errors:
+            self.log("设置", "", "", error)
+        self.root.update_idletasks()
+        self.root.bind("<Configure>", self.window_configured, add="+")
+        if self.window_maximized and os.name == "nt":
+            self.root.state("zoomed")
+        if auto_start:
+            self.auto_start_timer = self.root.after_idle(self.start_automatically)
+
+    def validate_config(self):
+        if self.config["data_source"] != "public":
+            raise ValueError("仅支持公开行情")
+        for field, minimum, maximum in (("interval", 1, 3600), ("cooldown", 0, 86400), ("duration", 3, 120)):
+            if not isinstance(self.config[field], int) or not minimum <= self.config[field] <= maximum:
+                raise ValueError(f"{field} 超出范围")
+        if not isinstance(self.config["tolerance"], (int, float)) or not 0.01 <= self.config["tolerance"] <= 10:
+            raise ValueError("价位阈值超出范围")
+        if not isinstance(self.config["signals"], list):
+            raise ValueError("信号设置格式错误")
+        if not all(isinstance(self.config[field], bool) for field in ("sound", "native")):
+            raise ValueError("提示音或系统通知设置格式错误")
+        if not set(self.config["signals"]).issubset(SIGNALS):
+            raise ValueError("包含未知信号")
+        if (not isinstance(self.config["history_hidden_types"], list)
+                or not all(isinstance(value, str) and value for value in self.config["history_hidden_types"])):
+            raise ValueError("记录类型筛选设置格式错误")
+        if type(self.config["stock_rows"]) is not int or not 3 <= self.config["stock_rows"] <= 60:
+            raise ValueError("股票表显示行数需要在 3–60 行之间")
+        if not isinstance(self.config["stocks"], list):
+            raise ValueError("股票列表格式错误")
+        codes = set()
+        for stock in self.config["stocks"]:
+            code = normalize_code(stock["code"])
+            if code in codes or code != stock["code"] or not isinstance(stock.get("name"), str):
+                raise ValueError("股票重复或格式错误")
+            codes.add(code)
+
+    def build_ui(self):
+        root = self.root
+        apply_app_icon(root, self.data_dir)
+        root.title("A 股盯盘 · 分时与日线信号提醒")
+        self.initial_size = fit_initial_window(root, self.config["window_size"])
+        self.last_normal_size = self.initial_size
+        apply_theme(root, STOCK_ROW_HEIGHT)
+        header = tk.Frame(root, bg=WHITE, padx=22, pady=16)
+        header.pack(fill="x")
+        tk.Label(header, text="A 股盯盘", fg=TEXT, bg=WHITE,
+                 font=("Microsoft YaHei UI", 21, "bold")).pack(side="left")
+        tk.Label(header, text="分时与日线信号  /  自选股票  /  Windows 提醒", fg=MUTED, bg=WHITE,
+                 font=("Microsoft YaHei UI", 10)).pack(side="left", padx=22, pady=(10, 0))
+        self.run_label = tk.Label(header, text="● 已停止", fg=WARNING, bg=WHITE,
+                                  font=("Microsoft YaHei UI", 11, "bold"))
+        self.run_label.pack(side="right")
+        self.tabs = ttk.Notebook(root)
+        self.tabs.pack(fill="both", expand=True)
+        self.watch_tab = ttk.Frame(self.tabs, style="Page.TFrame")
+        self.records_tab = ttk.Frame(self.tabs, style="Page.TFrame")
+        self.tabs.add(self.watch_tab, text="盯盘设置")
+        self.tabs.add(self.records_tab, text="信号与运行记录")
+        self.tabs.select(self.watch_tab)
+        scroll_area = ttk.Frame(self.watch_tab)
+        scroll_area.pack(fill="both", expand=True)
+        self.body_canvas = tk.Canvas(scroll_area, highlightthickness=0, bg=BG)
+        body_scroll = ttk.Scrollbar(scroll_area, orient="vertical", command=self.body_canvas.yview)
+        body_scroll.pack(side="right", fill="y")
+        self.body_canvas.pack(side="left", fill="both", expand=True)
+        self.body_canvas.configure(yscrollcommand=body_scroll.set)
+        body = ttk.Frame(self.body_canvas, padding=(18, 12), style="Page.TFrame")
+        body_window = self.body_canvas.create_window((0, 0), window=body, anchor="nw")
+        body.bind("<Configure>", lambda _: self.body_canvas.configure(scrollregion=self.body_canvas.bbox("all")))
+        self.body_canvas.bind("<Configure>", lambda event: self.body_canvas.itemconfigure(body_window, width=event.width))
+
+        def scroll_body(event):
+            if self.tabs.select() != str(self.watch_tab):
+                return
+            if isinstance(event.widget, (ttk.Treeview, ttk.Combobox, ttk.Spinbox)):
+                return
+            self.body_canvas.yview_scroll(-int(event.delta / 120), "units")
+
+        root.bind("<MouseWheel>", scroll_body, add="+")
+        market = ttk.Frame(body)
+        market.pack(fill="x", pady=(0, 5))
+        ttk.Label(market, text="行情数据").pack(side="left", padx=(0, 8))
+        ttk.Label(market, text="公开分时 · 多线程获取", foreground=PRIMARY).pack(side="left")
+        ttk.Label(market, text="分时与日线独立请求，股票支持代码、名称、拼音首字母检索", foreground=MUTED).pack(side="left", padx=12)
+        self.formula_status = tk.StringVar()
+        self.formula_status_label = ttk.Label(body, wraplength=1020, foreground=DANGER)
+        group = ttk.Labelframe(body, text="盯盘股票（点击代码、名称或双击行查看大单雷达）", padding=10)
+        group.pack(fill="x")
+        toolbar = ttk.Frame(group)
+        toolbar.pack(fill="x", pady=(0, 8))
+        ttk.Label(toolbar, text="代码 / 首字母").pack(side="left")
+        self.code_var, self.name_var = tk.StringVar(), tk.StringVar()
+        self.stock_picker = StockPicker(toolbar, self.code_var, self.stock_search, self.search_context,
+                                        self.pick_stock, self.add_stock, self.clear_picked_name)
+        self.stock_picker.pack(side="left", padx=6)
+        ttk.Label(toolbar, text="备注名称（可选）").pack(side="left")
+        ttk.Entry(toolbar, textvariable=self.name_var, width=13).pack(side="left", padx=6)
+        ttk.Button(toolbar, text="添加", style="Accent.TButton", command=self.add_stock).pack(side="left", padx=3)
+        ttk.Button(toolbar, text="编辑", command=self.edit_stock).pack(side="left", padx=3)
+        ttk.Button(toolbar, text="启用 / 暂停", command=self.toggle_stock).pack(side="left", padx=3)
+        ttk.Button(toolbar, text="删除", command=self.remove_stock).pack(side="left", padx=3)
+        columns = tuple(key for key, _, _ in STOCK_COLUMNS)
+        table = ttk.Frame(group)
+        table.pack(fill="x")
+        self.stocks = StockTable(table, columns=columns, show="headings",
+                                   height=self.config["stock_rows"], selectmode="extended", style="Stocks.Treeview")
+        for key, label, width in STOCK_COLUMNS:
+            self.stocks.heading(key, text=label)
+            self.stocks.column(key, width=self.config["stock_column_widths"].get(key, width), minwidth=45, stretch=False)
+        scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.stocks.yview)
+        self.stocks.configure(yscrollcommand=lambda *args: (scrollbar.set(*args), self.stocks.repaint_codes()))
+        scrollbar.pack(side="right", fill="y")
+        horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.stocks.xview)
+        horizontal.pack(side="bottom", fill="x")
+        self.stocks.configure(xscrollcommand=lambda *args: (horizontal.set(*args), self.stocks.repaint_codes()))
+        self.stocks.pack(fill="both", expand=True)
+        self.stocks.bind("<ButtonPress-1>", self.begin_stock_width_resize)
+        self.stocks.bind("<ButtonRelease-1>", self.stock_clicked, add="+")
+        self.stocks.bind("<Double-1>", self.stock_double_clicked)
+        self.stocks.bind("<<StockRowDoubleClick>>", self.stock_double_clicked)
+        self.stock_resize = tk.Label(group, text="────  上下拖动调整股票表高度  ────", cursor="sb_v_double_arrow",
+                                     bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9), pady=2)
+        self.stock_resize.pack(fill="x", pady=(5, 0))
+        self.stock_resize.bind("<ButtonPress-1>", self.begin_stock_resize)
+        self.stock_resize.bind("<B1-Motion>", self.resize_stock_height)
+        self.stock_resize.bind("<ButtonRelease-1>", self.save_stock_height)
+        settings = ttk.Labelframe(body, text="需要弹出的信号", padding=10)
+        settings.pack(fill="x", pady=10)
+        self.signal_all_var = tk.IntVar(value=0)
+        self.signal_all_check = self.checkbox(settings, "全选", self.signal_all_var, self.toggle_all_signals)
+        self.signal_all_check.configure(tristatevalue=-1)
+        self.signal_all_check.pack(anchor="w", pady=(0, 3))
+        choices = ttk.Frame(settings)
+        choices.pack(fill="x")
+        self.configure_check_grid(choices)
+        self.signal_vars = {}
+        self.signal_checks = {}
+        for index, (key, label) in enumerate(SIGNALS.items()):
+            variable = tk.BooleanVar(value=key in self.config["signals"])
+            self.signal_vars[key] = variable
+            check = self.checkbox(choices, label, variable)
+            check.configure(wraplength=120, justify="left")
+            check.grid(row=index // 6, column=index % 6, sticky="w", padx=(0, 8), pady=3)
+            self.signal_checks[key] = check
+        self.sync_select_all(self.signal_all_var, self.signal_vars)
+        options = ttk.Frame(settings)
+        options.pack(fill="x", pady=(7, 0))
+        ttk.Label(options, text="提醒方式：").pack(side="left", padx=(0, 6))
+        self.sound_var = tk.BooleanVar(value=self.config["sound"])
+        self.native_var = tk.BooleanVar(value=self.config["native"])
+        self.sound_check = self.checkbox(options, "提示音", self.sound_var)
+        self.sound_check.pack(side="left", padx=(0, 22))
+        self.native_check = self.checkbox(options, "系统通知", self.native_var)
+        self.native_check.pack(side="left", padx=(0, 22))
+        ttk.Label(options, text="勾选后立即保存并生效", foreground=MUTED).pack(side="left")
+        controls = ttk.Frame(settings)
+        controls.pack(fill="x", pady=(10, 5))
+        self.setting_vars = {}
+        for field, label, width in (("interval", "轮询秒", 5), ("cooldown", "同类提醒间隔秒", 6),
+                                    ("tolerance", "接近价位阈值 %", 5), ("duration", "弹窗秒", 5)):
+            ttk.Label(controls, text=label).pack(side="left", padx=(0, 5))
+            var = tk.StringVar(value=str(self.config[field]))
+            self.setting_vars[field] = var
+            widget = (ttk.Spinbox(controls, textvariable=var, width=width, from_=1, to=3600)
+                      if field == "interval" else ttk.Entry(controls, textvariable=var, width=width))
+            widget.pack(side="left", padx=(0, 14))
+        ttk.Label(settings, text="按已完成分钟计算；首次启动不补弹历史。‘压’表示进入阻力附近，默认距离 ≤ 0.3%。",
+                  foreground=MUTED).pack(anchor="w", pady=(5, 0))
+        ttk.Label(settings, text="日线：按当日不复权 K 线预警，每股每信号每天一次；盘中未收盘，信号可能变化。旧日线不弹窗。",
+                  foreground=MUTED).pack(anchor="w")
+        actions = ttk.Frame(self.watch_tab, padding=(18, 8))
+        actions.pack(side="bottom", fill="x")
+        self.start_button = ttk.Button(actions, text="开始盯盘", style="Accent.TButton", command=self.toggle_monitoring)
+        self.start_button.pack(side="left")
+        ttk.Button(actions, text="保存设置", command=self.save_settings).pack(side="left", padx=6)
+        ttk.Button(actions, text="刷新行情", command=self.refresh_once).pack(side="left", padx=6)
+        ttk.Button(actions, text="测试弹窗", command=self.test_popup).pack(side="left", padx=6)
+        ttk.Button(actions, text="打开数据目录", command=self.open_data_dir).pack(side="right")
+        self.history_panel = ttk.Labelframe(self.records_tab, text="信号与运行记录（最近3天，自动保存，双击查看详情）", padding=6)
+        self.history_panel.pack(fill="both", expand=True, padx=12, pady=10)
+        history = self.history_panel
+        history_search = ttk.Frame(history)
+        history_search.pack(fill="x", pady=(0, 8))
+        ttk.Label(history_search, text="股票搜索").pack(side="left")
+        self.history_search_var = tk.StringVar()
+        self.history_search_entry = ttk.Entry(history_search, textvariable=self.history_search_var, width=28)
+        self.history_search_entry.pack(side="left", padx=8)
+        self.history_search_entry.bind("<Return>", lambda _: self.apply_history_stock_filter())
+        self.history_search_entry.bind("<Escape>", lambda _: self.clear_history_stock_filter())
+        self.history_search_button = ttk.Button(history_search, text="搜索", command=self.apply_history_stock_filter)
+        self.history_search_button.pack(side="left")
+        self.history_search_clear = ttk.Button(history_search, text="清空", command=self.clear_history_stock_filter)
+        self.history_search_clear.pack(side="left", padx=6)
+        ttk.Label(history_search, text="代码 / 名称 / 拼音首字母", foreground=MUTED).pack(side="left", padx=6)
+        filter_header = ttk.Frame(history)
+        filter_header.pack(fill="x")
+        ttk.Label(filter_header, text="信号类型筛选（勾选显示，仅影响本页列表）", foreground=REGULAR).pack(side="left")
+        self.history_all_var = tk.IntVar(value=0)
+        self.history_all_check = self.checkbox(filter_header, "全选", self.history_all_var, self.toggle_all_history)
+        self.history_all_check.configure(tristatevalue=-1)
+        self.history_all_check.pack(side="left", padx=12)
+        self.history_filter_choices = ttk.Frame(history)
+        self.history_filter_choices.pack(fill="x", pady=(3, 8))
+        self.configure_check_grid(self.history_filter_choices)
+        self.history_filter_vars, self.history_filter_checks = {}, {}
+        for label in dict.fromkeys([*SIGNALS.values(), "运行", *self.config["history_hidden_types"], *self.history_store.signal_types()]):
+            self.add_history_filter(label)
+        self.history_more = ttk.Button(history, text="加载更早记录", command=self.load_more_history)
+        self.history_more.pack(side="bottom", anchor="e", pady=(6, 0))
+        self.history = BorderedTreeview(history, columns=("time", "stock", "signal", "detail"), show="headings", height=5)
+        for key, title, width in (("time", "时间", 227), ("stock", "股票", 213), ("signal", "信号", 165), ("detail", "内容", 555)):
+            self.history.heading(key, text=title)
+            self.history.column(key, width=width, minwidth=70, stretch=key == "detail")
+        history_scroll = ttk.Scrollbar(history, command=self.history.yview)
+        self.history.configure(yscrollcommand=history_scroll.set)
+        history_scroll.pack(side="right", fill="y")
+        self.history.pack(fill="both", expand=True)
+        self.history.bind("<Double-1>", self.show_record)
+        self.history.bind("<<BorderedRowDoubleClick>>", self.show_record)
+        self.history_search_trace = self.history_search_var.trace_add("write", self.schedule_history_stock_filter)
+        self.status_var = tk.StringVar(value="启动后自动盯盘；关闭窗口将停止监控，最小化可继续运行。")
+        ttk.Label(self.watch_tab, textvariable=self.status_var, foreground=REGULAR, wraplength=1020).pack(side="bottom", fill="x", padx=18, pady=(4, 0))
+
+    def window_configured(self, event):
+        if self.closing or event.widget != self.root:
+            return
+        state = self.root.state()
+        if state == "normal" and self.root.winfo_ismapped() and event.width > 1 and event.height > 1:
+            self.last_normal_size = (event.width, event.height)
+            self.window_maximized = False
+        elif state == "zoomed":
+            self.window_maximized = True
+        else:
+            return
+        if self.window_size_timer:
+            self.root.after_cancel(self.window_size_timer)
+        self.window_size_timer = self.root.after(300, self.save_window_size)
+
+    def save_window_size(self):
+        if self.window_size_timer:
+            self.root.after_cancel(self.window_size_timer)
+            self.window_size_timer = None
+        state = self.root.state()
+        if state == "normal" and self.root.winfo_ismapped():
+            self.last_normal_size = (self.root.winfo_width(), self.root.winfo_height())
+            self.window_maximized = False
+        elif state == "zoomed":
+            self.window_maximized = True
+        # 最小化或隐藏时保留普通窗口尺寸，不能记录为 1×1，也不恢复为隐藏状态。
+        width, height = self.last_normal_size
+        saved = {"width": width, "height": height, "maximized": self.window_maximized}
+        if saved != self.config["window_size"]:
+            self.config["window_size"] = saved
+            self.persist()
+
+    def begin_stock_resize(self, event):
+        self.stock_height_drag = (event.y_root, int(self.stocks.cget("height")))
+
+    def resize_stock_height(self, event):
+        if self.stock_height_drag is None:
+            return
+        start_y, start_rows = self.stock_height_drag
+        row_height = int(ttk.Style(self.root).lookup(self.stocks.cget("style"), "rowheight"))
+        rows = max(3, min(60, round(start_rows + (event.y_root - start_y) / row_height)))
+        self.stocks.configure(height=rows)
+
+    def save_stock_height(self, event):
+        self.resize_stock_height(event)
+        self.stock_height_drag = None
+        rows = int(self.stocks.cget("height"))
+        if rows != self.config["stock_rows"]:
+            self.config["stock_rows"] = rows
+            self.persist()
+
+    def begin_stock_width_resize(self, event):
+        self.stock_width_drag = self.stocks.identify_region(event.x, event.y) == "separator"
+
+    def end_stock_width_resize(self, _):
+        if not self.stock_width_drag:
+            return
+        self.stock_width_drag = False
+        if self.stock_width_timer:
+            self.root.after_cancel(self.stock_width_timer)
+        # Treeview 的类绑定随后才完成拖动，等待它确定最终宽度再保存。
+        self.stock_width_timer = self.root.after_idle(self.save_stock_widths)
+
+    def stock_clicked(self, event):
+        resizing = self.stock_width_drag
+        self.end_stock_width_resize(event)
+        if (not resizing and self.stocks.identify_region(event.x, event.y) == "cell"
+                and self.stocks.identify_column(event.x) in ("#1", "#2")):
+            self.open_radar(self.stocks.identify_row(event.y))
+
+    def stock_double_clicked(self, event):
+        if self.stocks.identify_region(event.x, event.y) == "cell":
+            self.open_radar(self.stocks.identify_row(event.y))
+
+    def open_radar(self, code):
+        if not code or not self.stocks.exists(code):
+            return
+        try:
+            self.radar.open(code)
+        except (OSError, ValueError) as error:
+            self.radar_error(str(error))
+
+    def radar_error(self, detail):
+        self.log("运行", "", "", detail)
+        messagebox.showerror("大单雷达", detail, parent=self.root)
+
+    def save_stock_widths(self):
+        self.stock_width_timer = None
+        widths = {key: int(self.stocks.column(key, "width")) for key, _, _ in STOCK_COLUMNS}
+        if widths != self.config["stock_column_widths"]:
+            self.config["stock_column_widths"] = normalize_stock_widths(widths)
+            self.persist()
+
+    def configure_check_grid(self, parent):
+        for column in range(6):
+            parent.columnconfigure(column, weight=1, uniform="checks")
+
+        def resize(event):
+            # 固定六列，小窗口通过文字换行保持勾选框完整可见。
+            wrap = max(24, event.width // 6 - 40)
+            for check in parent.winfo_children():
+                check.configure(wraplength=wrap)
+
+        parent.bind("<Configure>", resize)
+
+    def checkbox(self, parent, text, variable, command=None):
+        return ElementCheckbutton(parent, text=text, variable=variable,
+                                  command=command or self.apply_choices)
+
+    def apply_choices(self):
+        self.sync_select_all(self.signal_all_var, self.signal_vars)
+        self.config["signals"] = [key for key, var in self.signal_vars.items() if var.get()]
+        self.config["sound"] = self.sound_var.get()
+        self.config["native"] = self.native_var.get()
+        if self.persist():
+            self.status_var.set("信号、提示音和系统通知的勾选设置已保存并生效。")
+
+    @staticmethod
+    def sync_select_all(variable, choices):
+        selected = sum(bool(value.get()) for value in choices.values())
+        variable.set(1 if choices and selected == len(choices) else -1 if selected else 0)
+
+    def toggle_all_signals(self):
+        selected = self.signal_all_var.get() == 1
+        for variable in self.signal_vars.values():
+            variable.set(selected)
+        self.apply_choices()
+
+    def toggle_all_history(self):
+        selected = self.history_all_var.get() == 1
+        for variable in self.history_filter_vars.values():
+            variable.set(selected)
+        self.apply_history_filter()
+
+    def refresh_stocks(self):
+        selected = self.stocks.selection()
+        self.stocks.delete(*self.stocks.get_children())
+        self.stocks.quote_colors.clear()
+        self.stocks.sparkline_data.clear()
+        for stock in self.config["stocks"]:
+            code = stock["code"]
+            self.stocks.insert("", "end", iid=code, values=(code, stock["name"] or "等待行情识别", "",
+                "启用" if stock.get("enabled", True) else "暂停", "—", "—", "—", "—", "—", "—", "等待刷新",
+                self.daily_status.get(code, "等待日线刷新")))
+            if code in self.snapshots:
+                self.render_snapshot(*self.snapshots[code])
+        for code in selected:
+            if self.stocks.exists(code):
+                self.stocks.selection_add(code)
+        self.stocks.repaint_codes()
+
+    def persist(self):
+        try:
+            atomic_json(self.config_path, self.config)
+            return True
+        except OSError as error:
+            messagebox.showerror("设置未保存", str(error), parent=self.root)
+            return False
+
+    def search_context(self):
+        return "public", ""
+
+    def clear_picked_name(self):
+        if self.picked_name and self.name_var.get() == self.picked_name:
+            self.name_var.set("")
+        self.picked_name = ""
+
+    def pick_stock(self, stock):
+        if not self.name_var.get().strip() or self.name_var.get() == self.picked_name:
+            self.name_var.set(stock.name)
+        self.picked_name = stock.name
+
+    def add_stock(self):
+        try:
+            code = normalize_code(self.code_var.get())
+            if any(s["code"] == code for s in self.config["stocks"]):
+                raise ValueError("该股票已经在盯盘列表中")
+        except ValueError as error:
+            messagebox.showerror("无法添加", str(error), parent=self.root)
+            return
+        self.config["stocks"].append({"code": code, "name": self.name_var.get().strip(), "enabled": True})
+        self.generation += 1
+        self.poll_cancel.set()
+        self.persist()
+        self.refresh_stocks()
+        self.code_var.set("")
+        self.name_var.set("")
+        self.picked_name = ""
+        self.status_var.set(f"已添加 {code}。")
+
+    def edit_stock(self):
+        selected = self.stocks.selection()
+        if not selected:
+            return
+        stock = next(s for s in self.config["stocks"] if s["code"] == selected[0])
+        window = tk.Toplevel(self.root)
+        window.title("编辑盯盘股票")
+        window.configure(bg=WHITE)
+        window.transient(self.root)
+        window.resizable(False, False)
+        frame = ttk.Frame(window, padding=20)
+        frame.pack()
+        code, name = tk.StringVar(value=stock["code"]), tk.StringVar(value=stock["name"])
+        ttk.Label(frame, text="代码 / 首字母").grid(row=0, column=0, padx=8, pady=8)
+        previous_name = [stock["name"]]
+
+        def clear_name():
+            if previous_name[0] and name.get() == previous_name[0]:
+                name.set("")
+            previous_name[0] = ""
+
+        def choose_stock(selected):
+            if not name.get().strip() or name.get() == previous_name[0]:
+                name.set(selected.name)
+            previous_name[0] = selected.name
+
+        picker = StockPicker(frame, code, self.stock_search, self.search_context, choose_stock, on_change=clear_name)
+        picker.grid(row=0, column=1, pady=8)
+        ttk.Label(frame, text="备注名称").grid(row=1, column=0, padx=8, pady=8)
+        ttk.Entry(frame, textvariable=name, width=25).grid(row=1, column=1, pady=8)
+
+        def save():
+            try:
+                new_code = normalize_code(code.get())
+                if any(s is not stock and s["code"] == new_code for s in self.config["stocks"]):
+                    raise ValueError("股票已经存在")
+            except ValueError as error:
+                messagebox.showerror("无法保存", str(error), parent=window)
+                return
+            stock.update(code=new_code, name=name.get().strip())
+            self.generation += 1
+            self.poll_cancel.set()
+            self.persist()
+            self.refresh_stocks()
+            window.destroy()
+
+        ttk.Button(frame, text="保存", style="Accent.TButton", command=save).grid(row=2, column=1, sticky="e", pady=8)
+        picker.on_submit = save
+        window.grab_set()
+
+    def remove_stock(self):
+        selected = set(self.stocks.selection())
+        if not selected:
+            return
+        self.config["stocks"] = [s for s in self.config["stocks"] if s["code"] not in selected]
+        self.generation += 1
+        self.poll_cancel.set()
+        self.persist()
+        self.refresh_stocks()
+
+    def toggle_stock(self):
+        selected = set(self.stocks.selection())
+        for stock in self.config["stocks"]:
+            if stock["code"] in selected:
+                stock["enabled"] = not stock.get("enabled", True)
+        self.generation += 1
+        self.poll_cancel.set()
+        self.persist()
+        self.refresh_stocks()
+
+    def load_formula(self):
+        try:
+            formula = Formula(*self.formula_paths)
+            daily_formula = DailyFormula(*self.daily_paths)
+            self.formula = formula
+            self.daily_formula = daily_formula
+            self.formula_stamp = self.current_formula_stamp()
+            self.formula_status_label.pack_forget()
+            ready = [label for key, label in DAILY_SIGNALS.items() if key not in daily_formula.unavailable]
+            self.formula_status.set("已就绪：吸筹、分时低吸、机构、分时买入、支撑 / 阻力、" + "、".join(ready))
+            if daily_formula.uses_zxnh_approximation:
+                self.formula_status.set(self.formula_status.get() + f"；低买使用 {ZXNH_PERIOD} 日直线拟合近似")
+            if daily_formula.unavailable:
+                warnings = "；".join(f"{DAILY_SIGNALS[key]}暂停：{error}" for key, error in daily_formula.unavailable.items())
+                self.formula_status.set(self.formula_status.get() + "；" + warnings)
+                self.formula_status_label.configure(text=warnings)
+                self.formula_status_label.pack(anchor="w", pady=(6, 10))
+            return True
+        except (OSError, ValueError, RecursionError, OverflowError) as error:
+            self.formula = None
+            self.daily_formula = None
+            self.formula_status.set(f"公式不可用：{error}")
+            self.formula_status_label.configure(text=self.formula_status.get())
+            self.formula_status_label.pack(anchor="w", pady=(6, 10))
+            self.log("公式错误", "", "", str(error))
+            return False
+
+    def current_formula_stamp(self):
+        return tuple((str(path), path.stat().st_mtime_ns, path.stat().st_size)
+                     for path in self.formula_paths + self.daily_paths)
+
+    def read_settings(self):
+        updates = {"signals": [key for key, var in self.signal_vars.items() if var.get()],
+                   "sound": self.sound_var.get(), "native": self.native_var.get()}
+        try:
+            for field, var in self.setting_vars.items():
+                updates[field] = float(var.get()) if field == "tolerance" else int(var.get())
+            previous = self.config
+            self.config = {**previous, **updates}
+            try:
+                self.validate_config()
+            except (ValueError, TypeError, KeyError, OSError):
+                self.config = previous
+                raise
+        except (ValueError, TypeError, KeyError, OSError) as error:
+            messagebox.showerror("设置有误", str(error) + "\n请检查数值设置。\n轮询：1–3600 秒；间隔：0–86400 秒；阈值：0.01–10%；弹窗：3–120 秒。", parent=self.root)
+            return False
+        if not self.load_formula():
+            messagebox.showerror("公式不可用", self.formula_status.get(), parent=self.root)
+            return False
+        self.generation += 1
+        self.poll_cancel.set()
+        return self.persist()
+
+    def save_settings(self):
+        if self.read_settings():
+            self.status_var.set("设置已保存并生效。")
+
+    def cancel_auto_start(self):
+        if self.auto_start_timer:
+            self.root.after_cancel(self.auto_start_timer)
+            self.auto_start_timer = None
+
+    def start_automatically(self):
+        self.auto_start_timer = None
+        if self.closing or self.running:
+            return
+        if not any(s.get("enabled", True) for s in self.config["stocks"]):
+            self.status_var.set("请先添加并启用至少一只股票，再点击“开始盯盘”。")
+            return
+        self.start()
+
+    def toggle_monitoring(self):
+        if self.running:
+            self.stop()
+        else:
+            self.start()
+
+    def start(self):
+        self.cancel_auto_start()
+        if not self.read_settings():
+            return
+        if not any(s.get("enabled", True) for s in self.config["stocks"]):
+            self.status_var.set("请先添加并启用至少一只股票。")
+            return
+        if not self.running:
+            self.gate.baselines.clear()
+        self.running = True
+        self.run_label.configure(text="● 正在盯盘", fg=SUCCESS)
+        self.start_button.configure(text="停止盯盘", style="Danger.TButton", state="normal")
+        self.status_var.set("正在获取行情；分时首次建立基线，日线检查当日信号。")
+        self.log("运行", "", "", "已开始盯盘：公开行情，多线程获取")
+        self.poll()
+
+    def stop(self):
+        self.cancel_auto_start()
+        self.running = False
+        self.poll_cancel.set()
+        self.generation += 1
+        if self.timer:
+            self.root.after_cancel(self.timer)
+            self.timer = None
+        self.run_label.configure(text="● 已停止", fg=WARNING)
+        self.start_button.configure(text="开始盯盘", style="Accent.TButton", state="normal")
+        self.status_var.set("已停止盯盘。")
+        self.log("运行", "", "", "已停止盯盘")
+
+    def refresh_once(self):
+        if self.read_settings():
+            self.poll(manual=True)
+
+    def poll(self, manual=False):
+        if self.closing:
+            return
+        if self.timer:
+            self.root.after_cancel(self.timer)
+            self.timer = None
+        if self.busy:
+            self.status_var.set("行情请求正在进行，请稍候。")
+            return
+        if not self.running and not manual:
+            return
+        try:
+            stamp = self.current_formula_stamp()
+            if stamp != self.formula_stamp:
+                if not self.load_formula():
+                    self.stop()
+                    self.status_var.set("公式文件已变更且无法解析，盯盘已停止；请修正后重新开始。")
+                    return
+                self.generation += 1
+                self.gate.baselines.clear()
+                self.log("公式", "", "", "已重载公式，重新建立信号基线")
+        except OSError as error:
+            self.stop()
+            self.status_var.set(f"公式文件读取失败：{error}")
+            return
+        codes = [s["code"] for s in self.config["stocks"] if s.get("enabled", True)]
+        if not codes:
+            self.status_var.set("没有启用的股票。")
+            if self.running:
+                self.timer = self.root.after(self.config["interval"] * 1000, self.poll)
+            return
+        self.busy = True
+        self.poll_started = time.monotonic()
+        self.poll_cancel = threading.Event()
+        cancel = self.poll_cancel
+        generation, formula, tolerance = self.generation, self.formula, self.config["tolerance"]
+        daily_formula = self.daily_formula
+        need_daily_amount = "low_buy" in self.config["signals"] and "low_buy" not in daily_formula.unavailable
+        need_daily_average = "daily_escape" in self.config["signals"] and "daily_escape" not in daily_formula.unavailable
+        daily_options = {}
+        if need_daily_amount:
+            daily_options["include_amount"] = True
+        if need_daily_average:
+            daily_options["include_average"] = True
+        check_daily = bool(set(self.config["signals"]) & DAILY_SIGNALS.keys())
+        if not check_daily:
+            for code in codes:
+                self.set_daily_status(code, "日线提醒未勾选")
+        allow_alerts = self.running
+        messages, daily_provider = self.messages, self.daily_provider
+        worker_count = min(default_quote_workers(), len(codes))
+
+        def work():
+            futures = {}
+
+            def read_one(code, period):
+                if cancel.is_set():
+                    return None
+                if period == "daily":
+                    snapshot = daily_provider.get(code, **daily_options)
+                else:
+                    snapshot = fetch_snapshot(code)
+                if cancel.is_set():
+                    return None
+                calculation = (daily_formula.calculate(snapshot) if period == "daily"
+                               else formula.calculate(snapshot, tolerance))
+                return snapshot, calculation
+
+            try:
+                if cancel.is_set():
+                    return
+                # 分钟与日线使用独立、有上限的线程池，单股慢分时不会堵住日线任务。
+                with ExitStack() as stack:
+                    pool = stack.enter_context(ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="minute-quote"))
+                    futures = {pool.submit(read_one, code, "minute"): (code, "minute") for code in codes}
+                    if check_daily:
+                        daily_pool = stack.enter_context(ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="daily-quote"))
+                        futures.update({daily_pool.submit(read_one, code, "daily"):
+                                        (code, "daily") for code in codes})
+                    for future in as_completed(futures):
+                        if cancel.is_set():
+                            for pending in futures:
+                                pending.cancel()
+                            break
+                        code, period = futures[future]
+                        try:
+                            result = future.result()
+                            if result is None:
+                                continue
+                            snapshot, calculation = result
+                            if period == "daily":
+                                messages.put(("daily", generation, allow_alerts, snapshot, calculation))
+                            else:
+                                messages.put(("snapshot", generation, allow_alerts, snapshot, calculation))
+                        except Exception as error:
+                            messages.put(("daily_error" if period == "daily" else "error", generation, code, str(error)))
+            finally:
+                messages.put(("done", generation))
+
+        threading.Thread(target=work, daemon=True, name="stock-poll").start()
+
+    def drain(self):
+        if self.closing:
+            return
+        notifications = []
+        try:
+            while True:
+                message = self.messages.get_nowait()
+                kind, generation = message[:2]
+                if kind == "done":
+                    self.busy = False
+                    if self.running:
+                        delay = poll_delay(self.config["interval"], self.poll_started) if generation == self.generation else 200
+                        self.timer = self.root.after(delay, self.poll)
+                    try:
+                        atomic_json(self.state_path, self.gate.state)
+                    except OSError as error:
+                        self.log("存储错误", "", "", str(error))
+                    continue
+                if generation != self.generation:
+                    continue
+                if kind == "daily_error":
+                    _, _, code, error = message
+                    previous = self.daily_status.get(code)
+                    self.set_daily_status(code, "日线获取失败：" + error)
+                    if previous != self.daily_status.get(code):
+                        self.log("日线错误", code, "", error)
+                    continue
+                if kind == "daily":
+                    _, _, allow_alerts, snapshot, signals = message
+                    self.handle_daily(snapshot, signals, allow_alerts, notifications)
+                    continue
+                if kind == "error":
+                    _, _, code, error = message
+                    if self.stocks.exists(code):
+                        self.snapshots.pop(code, None)
+                        for field in ("price", "opening", "change", "support", "resistance", "time"):
+                            self.stocks.set(code, field, "—")
+                        self.stocks.set(code, "status", "获取失败：" + error)
+                        self.stocks.set_quote_color(code, None, None)
+                        self.stocks.set_sparkline(code)
+                    self.log("行情错误", code, "", error)
+                    continue
+                _, _, allow_alerts, snapshot, calculation = message
+                signals, support, resistance = calculation
+                self.snapshots[snapshot.code] = (snapshot, support[-1], resistance[-1])
+                self.render_snapshot(snapshot, support[-1], resistance[-1])
+                warnings = [f"{SIGNALS[key]}暂停：{error}" for key, error in getattr(signals, "errors", {}).items()
+                            if key in self.config["signals"]]
+                if warnings and self.stocks.exists(snapshot.code):
+                    status = self.stocks.set(snapshot.code, "status")
+                    self.stocks.set(snapshot.code, "status", status + " · " + "；".join(warnings))
+                if allow_alerts and self.running:
+                    events = self.gate.process(snapshot, signals, self.config["signals"], self.config["cooldown"])
+                    for event in events:
+                        index = snapshot.minutes.index(event["minute"])
+                        detail = (f"{event['minute'][:2]}:{event['minute'][2:]} 价格 {event['price']:.3f}；"
+                                  f"支撑 {support[index]:.3f} / 阻力 {resistance[index]:.3f}")
+                        context = dict(getattr(signals, "context", {}).get(event["signal"], {}))
+                        if context:
+                            levels = context.pop("level", None)
+                            if levels is not None:
+                                context["level"] = levels[index]
+                            event["indicator"] = context
+                            detail = (f"{event['minute'][:2]}:{event['minute'][2:]} 价格 {event['price']:.3f}；"
+                                      f"指标：{context['indicator_file']}")
+                            if "level" in context:
+                                detail += f"；触发线 {context['level']:.3f}"
+                        event["change_percent"] = signal_change(event["price"], snapshot.previous)
+                        event["detail"] = detail
+                        event["formula"] = self.formula.digest
+                        event["source"] = snapshot.source
+                        event["source_detail"] = snapshot.source_detail
+                        self.log("提醒", snapshot.code, SIGNALS[event["signal"]], detail, snapshot.name, event=event)
+                        notifications.append(event)
+                state = "数据正常" if is_fresh(snapshot) else "休市或数据未更新，不弹窗"
+                self.status_var.set(f"检查于 {china_now():%H:%M:%S} · 公开分时 · 行情 {datetime_display(snapshot.quote_time)} · {state}")
+        except queue.Empty:
+            pass
+        except Exception as error:
+            self.log("运行错误", "", "", str(error))
+            self.write_error()
+        if notifications:
+            self.notify(notifications)
+        self.drain_timer = self.root.after(150, self.drain)
+
+    def render_snapshot(self, snapshot, support, resistance):
+        code = snapshot.code
+        if not self.stocks.exists(code):
+            return
+        stock = next(s for s in self.config["stocks"] if s["code"] == code)
+        if not stock["name"] and snapshot.name != code[2:]:
+            stock["name"] = snapshot.name
+            self.persist()
+        status = "正常 · 已完成 " + snapshot.minute[:2] + ":" + snapshot.minute[2:]
+        if snapshot.source_detail:
+            status += " · " + snapshot.source_detail
+        if not is_fresh(snapshot):
+            status = "休市 / 行情延迟 · 不弹窗"
+        if not stock.get("enabled", True):
+            status = "该股票已暂停"
+        values = (code, stock["name"] or snapshot.name, "", "启用" if stock.get("enabled", True) else "暂停",
+                  f"{snapshot.current:.3f}", f"{snapshot.opening:.3f}" if math.isfinite(snapshot.opening) else "—",
+                  f"{snapshot.change_percent:+.2f}%" if math.isfinite(snapshot.change_percent) else "—",
+                  f"{support:.3f}", f"{resistance:.3f}",
+                  datetime_display(snapshot.quote_time), status, self.daily_status.get(code, "等待日线刷新"))
+        self.stocks.item(code, values=values)
+        self.stocks.set_quote_color(code, snapshot.current, snapshot.previous)
+        self.stocks.set_sparkline(code, snapshot)
+
+    def set_daily_status(self, code, text):
+        self.daily_status[code] = text
+        if self.stocks.exists(code):
+            self.stocks.set(code, "daily", text)
+
+    def handle_daily(self, snapshot, signals, allow_alerts, notifications):
+        date = f"{snapshot.date[:4]}-{snapshot.date[4:6]}-{snapshot.date[6:]}"
+        active = [DAILY_SIGNALS[key].replace("（日线）", "") for key in DAILY_SIGNALS
+                  if key in self.config["signals"] and truth(signals[key][-1])]
+        fresh = daily_is_fresh(snapshot)
+        status = f"{date} · {' / '.join(active) if active else '无信号'}"
+        warnings = [f"{DAILY_SIGNALS[key]}暂停：{error}" for key, error in getattr(signals, "errors", {}).items()
+                    if key in self.config["signals"]]
+        if warnings:
+            status += " · " + "；".join(warnings)
+        if not fresh:
+            status += " · 休市或未更新，不弹窗"
+        self.set_daily_status(snapshot.code, status)
+        if not allow_alerts or not self.running:
+            return
+        for event in self.daily_gate.process(snapshot, signals, self.config["signals"]):
+            phase = "盘中未收盘，信号可能变化" if china_now().strftime("%H%M") < "1500" else "收盘后检查"
+            detail = f"日线 {date} 价格 {event['price']:.3f}；{phase}；{snapshot.source_detail}"
+            context = getattr(signals, "context", {}).get(event["signal"], {})
+            if context.get("zxnh_mode") == "approximate":
+                detail += (f"；直线拟合近似（{context['zxnh_period']}日），"
+                           f"区间 {context['stage_low']:.3f}–{context['stage_high']:.3f}，"
+                           f"拟合下轨 {context['lower']:.3f}")
+                event.update(context)
+            if event["signal"] == "daily_escape" and "current_average" in context:
+                detail += f"；当日真实均价 {context['current_average']:.4f}（{datetime_display(context['average_time'])}）"
+                event.update(context)
+            previous = snapshot.bars[-2].close if len(snapshot.bars) >= 2 else math.nan
+            event.update(detail=detail, formula=self.daily_formula.digest, source=snapshot.source,
+                         source_detail=snapshot.source_detail, change_percent=signal_change(event["price"], previous))
+            self.log("提醒", snapshot.code, SIGNALS[event["signal"]], detail, snapshot.name, event=event)
+            notifications.append(event)
+
+    def add_history_filter(self, label):
+        if label in self.history_filter_vars:
+            return
+        index = len(self.history_filter_vars)
+        variable = tk.BooleanVar(value=label not in self.config["history_hidden_types"])
+        check = self.checkbox(self.history_filter_choices, label, variable, self.apply_history_filter)
+        check.configure(wraplength=max(24, self.history_filter_choices.winfo_width() // 6 - 40), justify="left")
+        check.grid(row=index // 6, column=index % 6, sticky="w", padx=(0, 8), pady=2)
+        self.history_filter_vars[label] = variable
+        self.history_filter_checks[label] = check
+        self.sync_select_all(self.history_all_var, self.history_filter_vars)
+
+    def apply_history_filter(self):
+        self.sync_select_all(self.history_all_var, self.history_filter_vars)
+        self.config["history_hidden_types"] = [label for label, variable in self.history_filter_vars.items() if not variable.get()]
+        self.persist()
+        self.apply_history_stock_filter()
+
+    def schedule_history_stock_filter(self, *_):
+        if self.history_search_timer:
+            self.root.after_cancel(self.history_search_timer)
+        self.history_search_timer = self.root.after(200, self.apply_history_stock_filter)
+
+    def clear_history_stock_filter(self):
+        self.history_search_var.set("")
+        self.apply_history_stock_filter()
+
+    def apply_history_stock_filter(self):
+        if self.history_search_timer:
+            self.root.after_cancel(self.history_search_timer)
+            self.history_search_timer = None
+        self.history_stock_query = self.history_search_var.get().strip()
+        self.history_stock_codes = self.stock_search.matching_codes(self.history_stock_query)
+        self.history.delete(*self.history.get_children())
+        self.history_times.clear()
+        self.history_cursor, self.history_page_limit = None, 0
+        self.load_more_history()
+
+    def render_record(self, record, index=0):
+        self.add_history_filter(record["signal"])
+        if not self.history_filter_vars[record["signal"]].get():
+            return
+        if not self.history_store.matches_stock(record, self.history_stock_query, self.history_stock_codes):
+            return
+        identity = f"log-{record['id']}"
+        if self.history.exists(identity):
+            return
+        self.history.insert("", index, iid=identity, values=(
+            record["time"][:19].replace("T", " "), f"{record['code']} {record['name']}".strip(),
+            record["signal"], record["detail"]))
+        self.history_times[identity] = record["stamp"]
+
+    def load_more_history(self):
+        types = [label for label, variable in self.history_filter_vars.items() if variable.get()]
+        records = self.history_store.load(before=self.history_cursor, signal_types=types,
+                                          stock_query=self.history_stock_query, stock_codes=self.history_stock_codes)
+        self.history_page_limit += 500
+        for record in records:
+            self.render_record(record, "end")
+        if records:
+            self.history_cursor = (records[-1]["stamp"], records[-1]["id"])
+        self.history_more.configure(state="normal" if len(records) == 500 else "disabled")
+
+    def prune_history(self):
+        try:
+            cutoff = self.history_store.prune()
+            for identity, stamp in list(self.history_times.items()):
+                if stamp < cutoff:
+                    self.history.delete(identity)
+                    del self.history_times[identity]
+        except (OSError, sqlite3.Error) as error:
+            self.log("日志错误", "", "", f"清理过期记录失败：{error}")
+        if not self.closing:
+            self.history_timer = self.root.after(60_000, self.prune_history)
+
+    def log(self, category, code, signal, detail, name="", *, event=None):
+        signal = canonical_signal_label(signal)
+        self.add_history_filter(signal or category)
+        try:
+            record = self.history_store.append(category, code, signal, detail, name, event=event)
+            self.render_record(record)
+            children = self.history.get_children()
+            if len(children) > self.history_page_limit:
+                # 只限制已展开的界面行数，数据库仍保留完整三天记录，可继续翻页。
+                for identity in children[self.history_page_limit:]:
+                    self.history.delete(identity)
+                    self.history_times.pop(identity, None)
+                retained = [identity for identity in children[:self.history_page_limit] if identity in self.history_times]
+                if retained:
+                    last = retained[-1]
+                    self.history_cursor = (self.history_times[last], int(last[4:]))
+                self.history_more.configure(state="normal")
+        except (OSError, sqlite3.Error) as error:
+            # 不递归写日志；保留界面提示，避免磁盘故障让盯盘线程停止。
+            self.status_var.set(f"日志保存失败：{error}")
+            if (self.history_filter_vars[signal or category].get()
+                    and self.history_store.matches_stock({"code": code, "name": name},
+                                                         self.history_stock_query, self.history_stock_codes)):
+                self.history.insert("", 0, values=(china_now().strftime("%Y-%m-%d %H:%M:%S"),
+                    f"{code} {name}".strip(), signal or category, f"{detail}（日志保存失败：{error}）"))
+
+    def show_record(self, _=None):
+        selected = self.history.selection()
+        if selected:
+            values = self.history.item(selected[0], "values")
+            messagebox.showinfo("记录详情", "\n".join(values), parent=self.root)
+
+    def test_popup(self):
+        if not self.read_settings():
+            return
+        self.notify([{"code": "sh600000", "name": "弹窗测试（模拟）", "signal": "moneybag",
+                      "change_percent": 1.25,
+                      "detail": "这是分时买入的模拟提醒，用于验证弹窗与提示音，不是真实股票信号。"}])
+
+    def notify(self, events):
+        title = f"A 股盯盘 · {len(events)} 条信号" if len(events) > 1 else f"{events[0]['name']} {SIGNALS[events[0]['signal']]}"
+        rows = []
+        for event in events:
+            heading = f"{event['code']} {event['name']} · {SIGNALS[event['signal']]}"
+            change, tag = notification_change(event)
+            rows.append((heading, change, tag, event["detail"]))
+        lines = [f"{heading}  {change}\n{detail}" for heading, change, _, detail in rows]
+        if self.config["sound"] and os.name == "nt":
+            import winsound
+            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+        if self.config["native"]:
+            try:
+                self.notifier.notify(title, "\n".join(lines))
+            except OSError as error:
+                self.log("系统通知", "", "", str(error))
+            return
+
+        # 单个卡片展示多股票批次；保留最多三个卡片，不无限堆积弹窗。
+        if len(self.popups) >= 3:
+            old = self.popups.pop(0)
+            self.root.after_cancel(self.popup_timers.pop(old))
+            if old.winfo_exists():
+                old.destroy()
+        popup = tk.Toplevel(self.root)
+        popup.withdraw()
+        popup.title("A 股盯盘信号")
+        popup.attributes("-topmost", True)
+        popup.configure(bg=WHITE, highlightbackground=LINE, highlightthickness=1)
+        popup.minsize(300, 150)
+        tk.Frame(popup, bg=PRIMARY, height=3).pack(fill="x")
+        tk.Label(popup, text=title, font=("Microsoft YaHei UI", 13, "bold"),
+                 bg=WHITE, fg=TEXT, anchor="w", padx=18, pady=14).pack(fill="x")
+        tk.Frame(popup, bg=LINE, height=1).pack(fill="x", padx=18)
+        summary = f"另有 {len(lines) - 5} 条，详见主窗口记录。" if len(lines) > 5 else ""
+        sample = "\n\n".join(lines[:5] + ([summary] if summary else []))
+        measurement = tk.Label(popup, text=sample, font=("Microsoft YaHei UI", 10),
+                               wraplength=416, padx=16, pady=14)
+
+        def dismiss():
+            timer = self.popup_timers.pop(popup, None)
+            if timer:
+                self.root.after_cancel(timer)
+            if popup in self.popups:
+                self.popups.remove(popup)
+            if popup.winfo_exists():
+                popup.destroy()
+
+        ttk.Button(popup, text="知道了", command=dismiss, style="Accent.TButton").pack(side="bottom", anchor="e", padx=16, pady=(0, 14))
+        popup.protocol("WM_DELETE_WINDOW", dismiss)
+        popup.update_idletasks()
+        width = round(450 * 1.15)
+        height = round((popup.winfo_reqheight() + measurement.winfo_reqheight()) * 1.15)
+        measurement.destroy()
+        saved = self.config.get("popup_size")
+        if (isinstance(saved, dict) and type(saved.get("width")) is int and
+                type(saved.get("height")) is int and saved["width"] >= 300 and saved["height"] >= 150):
+            width, height = saved["width"], saved["height"]
+
+        body = tk.Frame(popup, bg=WHITE)
+        body.pack(fill="both", expand=True, padx=16, pady=(10, 8))
+        scrollbar = ttk.Scrollbar(body, orient="vertical")
+        content = tk.Text(body, wrap="word", background=WHITE, foreground=REGULAR,
+                          font=("Microsoft YaHei UI", 10), relief="flat", highlightthickness=0,
+                          yscrollcommand=scrollbar.set)
+        scrollbar.configure(command=content.yview)
+        scrollbar.pack(side="right", fill="y")
+        content.pack(side="left", fill="both", expand=True)
+        content.tag_configure("up", foreground="#d93025")
+        content.tag_configure("down", foreground="#008542")
+        for heading, change, tag, detail in rows[:5]:
+            content.insert("end", f"{heading}  ")
+            content.insert("end", change, tag)
+            content.insert("end", f"\n{detail}\n\n")
+        if summary:
+            content.insert("end", summary)
+        content.configure(state="disabled")
+        # 工作区排除任务栏；多显示器使用主显示器工作区。
+        right, bottom = self.root.winfo_screenwidth(), self.root.winfo_screenheight() - 46
+        if os.name == "nt":
+            from ctypes import wintypes
+            rect = wintypes.RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
+                right, bottom = rect.right, rect.bottom
+        width, height = min(width, right - 36), min(height, bottom - 36)
+        x, y = right - width - 18, max(0, bottom - height - 18 - len(self.popups) * 65)
+        popup.geometry(f"{width}x{height}+{max(0, x)}+{y}")
+        self.popups.append(popup)
+        self.popup_timers[popup] = self.root.after(self.config["duration"] * 1000, dismiss)
+        popup.deiconify()
+        popup.update_idletasks()
+        last_size = (popup.winfo_width(), popup.winfo_height())
+
+        def remember_size(event):
+            nonlocal last_size
+            size = (event.width, event.height)
+            if event.widget != popup or popup.state() != "normal" or size == last_size:
+                return
+            last_size = size
+            self.config["popup_size"] = {"width": event.width, "height": event.height}
+            self.persist()
+
+        popup.bind("<Configure>", remember_size)
+
+    def open_data_dir(self):
+        if os.name == "nt":
+            os.startfile(self.data_dir)
+
+    def write_error(self):
+        with (self.data_dir / "errors.log").open("a", encoding="utf-8") as output:
+            output.write(f"\n{china_now().isoformat()}\n{traceback.format_exc()}")
+
+    def hide_to_tray(self):
+        if self.closing:
+            return
+        self.save_window_size()
+        if os.name != "nt":
+            self.root.iconify()
+            return
+        try:
+            self.notifier.ensure_visible()
+        except OSError as error:
+            self.log("系统托盘", "", "", str(error))
+            messagebox.showerror("无法隐藏到托盘", str(error), parent=self.root)
+            return
+        self.root.withdraw()
+        self.log("运行", "", "", "主窗口已隐藏到系统托盘，盯盘继续运行；右键托盘图标可退出")
+
+    def show_window(self):
+        if self.closing:
+            return
+        maximized = self.window_maximized
+        self.root.deiconify()
+        self.root.state("zoomed" if maximized and os.name == "nt" else "normal")
+        self.root.lift()
+        self.root.focus_force()
+
+    def close(self):
+        if self.closing:
+            return
+        self.save_window_size()
+        self.radar.close()
+        if self.history_search_timer:
+            self.root.after_cancel(self.history_search_timer)
+            self.history_search_timer = None
+        self.history_search_var.trace_remove("write", self.history_search_trace)
+        if self.stock_width_timer:
+            self.root.after_cancel(self.stock_width_timer)
+            self.stock_width_timer = None
+        self.save_stock_widths()
+        self.cancel_auto_start()
+        self.log("运行", "", "", "应用关闭，盯盘已停止")
+        self.closing = True
+        self.running = False
+        self.poll_cancel.set()
+        if self.timer:
+            self.root.after_cancel(self.timer)
+        self.root.after_cancel(self.drain_timer)
+        self.root.after_cancel(self.history_timer)
+        for timer in self.popup_timers.values():
+            self.root.after_cancel(timer)
+        self.notifier.dispose()
+        try:
+            atomic_json(self.state_path, self.gate.state)
+        except OSError:
+            pass
+        self.history_store.close()
+        if getattr(self.root, "_taskbar_identity", None):
+            self.root._taskbar_identity.close()
+        self.root.destroy()
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] in ("--radar", "--radar-self-test"):
+        from radar import main as radar_main
+        raise SystemExit(radar_main(sys.argv[1:]))
+    from crash_log import install_crash_logging
+    try:
+        install_crash_logging(DATA_DIR / "crashes")
+    except OSError:
+        pass
+    if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
+        from runtime_check import run_self_test
+        raise SystemExit(run_self_test(Path(sys.argv[2])))
+    if os.name == "nt":
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AShareWatch.Desktop")
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except (AttributeError, OSError):
+            pass
+        # 防止双击多次启动造成重复弹窗。
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel.CreateMutexW.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        mutex = kernel.CreateMutexW(None, False, "Local\\AShareWatchDesktop")
+        if not mutex:
+            raise ctypes.WinError(ctypes.get_last_error())
+        if ctypes.get_last_error() == 183:
+            kernel.CloseHandle(mutex)
+            ctypes.windll.user32.MessageBoxW(None, "盯盘工具已经启动，请双击系统托盘图标打开已有窗口。", "A 股盯盘", 64)
+            return
+    root = tk.Tk()
+    app = App(root)
+
+    def callback_error(*args):
+        with (app.data_dir / "errors.log").open("a", encoding="utf-8") as output:
+            output.write("".join(traceback.format_exception(*args)))
+        sys.excepthook(*args)
+        messagebox.showerror("运行错误", str(args[1]), parent=root)
+
+    root.report_callback_exception = callback_error
+    try:
+        root.mainloop()
+    finally:
+        if os.name == "nt":
+            kernel.CloseHandle(mutex)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        (DATA_DIR / "startup-error.log").write_text(traceback.format_exc(), encoding="utf-8")
+        if os.name == "nt":
+            ctypes.windll.user32.MessageBoxW(None, f"启动失败，详见 {DATA_DIR / 'startup-error.log'}", "A 股盯盘", 16)
+        raise

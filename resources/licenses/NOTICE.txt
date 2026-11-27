@@ -1,0 +1,22 @@
+A 股盯盘：公开行情适配说明
+
+参考项目：a-stock-data（simonlin1212）
+https://github.com/simonlin1212/a-stock-data
+参考版本：2026-11-18 获取的 main 分支 SKILL.md，V3.10.4
+许可证：Apache License 2.0，全文见 a-stock-data-LICENSE.txt。
+
+market_http.py / public_market.py 依据该项目 §1.1 / §1.2 的腾讯报价、
+1 分钟 K 线接口、三入口冷却策略及成交量单位说明，以 Python 标准库重新适配。
+本地改动包括分钟完整性校验、独立接口冷却、线程安全、真实分时均价补充与缓存。
+未引入或执行远端 Skill 文件，也未依赖其 pandas / requests 环境。
+
+百度财经备用分时接口：
+https://finance.baidu.com/
+https://finance.baidu.com/opendata
+2026-11-19 根据官网公开脚本及实际 JSON 响应编写独立标准库适配器 baidu_market.py，
+按字段名称读取报价、真实分钟成交量及累计均价，并增加股票、日期、时效与完成分钟校验。
+
+百度财经同时提供真实日线成交额，按股票身份、日期、成交量及不复权价格范围验证后使用。
+
+2026-11-20 内置 stock_catalog.json 为构建时提取的公开 A 股代码、名称及拼音首字母快照。
+仅用于离线股票检索，不含行情、账户、自选股或原始目录文件。构建条数和源文件摘要见 stock_catalog_info.json。
