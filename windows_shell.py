@@ -336,3 +336,7 @@ class WindowsTray:
             self.user.DestroyIcon(self.icon_handle)
             self.icon_handle = None
         self.on_show = self.on_exit = None
+def show_alert_window(window):
+    # Tk's Windows deiconify command explicitly brings the window to the
+    # foreground. Setting its WM state maps it without that extra step.
+    window.wm_state("normal")

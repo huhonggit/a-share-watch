@@ -8,6 +8,7 @@ import math
 import os
 import queue
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -30,7 +31,7 @@ from stock_search import StockSearch
 from app_paths import default_daily_formula_paths, default_formula_paths, persistent_icon_path, resource_path
 from daily import DAILY_SIGNALS, ZXNH_PERIOD, DailyAlertGate, DailyFormula, DailyProvider, daily_is_fresh
 from history_store import HistoryStore
-from windows_shell import TaskbarIdentity, WindowsTray, fit_initial_window, normalize_window_size
+from windows_shell import TaskbarIdentity, WindowsTray, fit_initial_window, normalize_window_size, show_alert_window
 
 DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "AShareWatch"
 STOCK_COLUMNS = (
@@ -43,12 +44,15 @@ DEFAULTS = {
     "settings_version": 10, "stocks": [], "signals": list(SIGNALS),
     "data_source": "public",
     "interval": 20, "cooldown": 180, "tolerance": 0.3, "duration": 12,
-    "sound": True, "native": True,
+    "sound": True, "native": True, "speech": False,
+    "speech_volume": 100, "speech_speed": "1",
+    "popup_position": "右下角",
     "stock_rows": 12,
     "stock_column_widths": {},
     "window_size": None,
     "history_hidden_types": ["运行"],
 }
+SPEECH_RATES = {"1": 0, "1.5": 4, "2": 7}
 
 
 def normalize_stock_widths(value):
@@ -181,6 +185,7 @@ class App:
         self.formula = None
         self.daily_formula = None
         self.formula_stamp = None
+        self.speech_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="speech")
         self.popups = []
         self.popup_timers = {}
         self.snapshots = {}
@@ -235,8 +240,14 @@ class App:
             raise ValueError("价位阈值超出范围")
         if not isinstance(self.config["signals"], list):
             raise ValueError("信号设置格式错误")
-        if not all(isinstance(self.config[field], bool) for field in ("sound", "native")):
-            raise ValueError("提示音或系统通知设置格式错误")
+        if not all(isinstance(self.config[field], bool) for field in ("sound", "native", "speech")):
+            raise ValueError("提醒方式设置格式错误")
+        if type(self.config["speech_volume"]) is not int or not 0 <= self.config["speech_volume"] <= 100:
+            raise ValueError("语音音量需在 0–100 之间")
+        if self.config["speech_speed"] not in SPEECH_RATES:
+            raise ValueError("语音倍速需为 1、1.5 或 2")
+        if self.config["popup_position"] not in ("左下角", "右下角"):
+            raise ValueError("弹窗位置需为左下角或右下角")
         if not set(self.config["signals"]).issubset(SIGNALS):
             raise ValueError("包含未知信号")
         if (not isinstance(self.config["history_hidden_types"], list)
@@ -371,7 +382,21 @@ class App:
         self.sound_check.pack(side="left", padx=(0, 22))
         self.native_check = self.checkbox(options, "系统通知", self.native_var)
         self.native_check.pack(side="left", padx=(0, 22))
-        ttk.Label(options, text="勾选后立即保存并生效", foreground=MUTED).pack(side="left")
+        self.speech_var = tk.BooleanVar(value=self.config["speech"])
+        self.speech_check = self.checkbox(options, "语音播报", self.speech_var)
+        self.speech_check.pack(side="left", padx=(0, 22))
+        ttk.Label(options, text="语音音量").pack(side="left", padx=(0, 5))
+        self.speech_volume_var = tk.StringVar(value=f'{self.config["speech_volume"]}%')
+        volume = ttk.Combobox(options, textvariable=self.speech_volume_var, width=5,
+                              state="readonly", values=[f"{value}%" for value in range(0, 101, 5)])
+        volume.pack(side="left", padx=(0, 14))
+        ttk.Label(options, text="倍速").pack(side="left", padx=(0, 5))
+        self.speech_speed_var = tk.StringVar(value=f'{self.config["speech_speed"]} 倍')
+        speed = ttk.Combobox(options, textvariable=self.speech_speed_var, width=6,
+                             state="readonly", values=[f"{value} 倍" for value in SPEECH_RATES])
+        speed.pack(side="left")
+        for widget in (volume, speed):
+            widget.bind("<<ComboboxSelected>>", self.apply_speech_settings)
         controls = ttk.Frame(settings)
         controls.pack(fill="x", pady=(10, 5))
         self.setting_vars = {}
@@ -383,6 +408,12 @@ class App:
             widget = (ttk.Spinbox(controls, textvariable=var, width=width, from_=1, to=3600)
                       if field == "interval" else ttk.Entry(controls, textvariable=var, width=width))
             widget.pack(side="left", padx=(0, 14))
+        ttk.Label(controls, text="弹窗位置").pack(side="left", padx=(0, 5))
+        self.popup_position_var = tk.StringVar(value=self.config["popup_position"])
+        position = ttk.Combobox(controls, textvariable=self.popup_position_var, width=7,
+                                state="readonly", values=("右下角", "左下角"))
+        position.pack(side="left")
+        position.bind("<<ComboboxSelected>>", self.apply_popup_position)
         ttk.Label(settings, text="按已完成分钟计算；首次启动不补弹历史。‘压’表示进入阻力附近，默认距离 ≤ 0.3%。",
                   foreground=MUTED).pack(anchor="w", pady=(5, 0))
         ttk.Label(settings, text="日线：按当日不复权 K 线预警，每股每信号每天一次；盘中未收盘，信号可能变化。旧日线不弹窗。",
@@ -554,8 +585,20 @@ class App:
         self.config["signals"] = [key for key, var in self.signal_vars.items() if var.get()]
         self.config["sound"] = self.sound_var.get()
         self.config["native"] = self.native_var.get()
+        self.config["speech"] = self.speech_var.get()
         if self.persist():
-            self.status_var.set("信号、提示音和系统通知的勾选设置已保存并生效。")
+            self.status_var.set("信号及提醒方式的勾选设置已保存并生效。")
+
+    def apply_speech_settings(self, _event):
+        self.config.update(speech_volume=int(self.speech_volume_var.get().removesuffix("%")),
+                           speech_speed=self.speech_speed_var.get().removesuffix(" 倍"))
+        if self.persist():
+            self.status_var.set("语音音量和倍速已保存并生效。")
+
+    def apply_popup_position(self, _event):
+        self.config["popup_position"] = self.popup_position_var.get()
+        if self.persist():
+            self.status_var.set("弹窗位置已保存并生效。")
 
     @staticmethod
     def sync_select_all(variable, choices):
@@ -733,7 +776,8 @@ class App:
 
     def read_settings(self):
         updates = {"signals": [key for key, var in self.signal_vars.items() if var.get()],
-                   "sound": self.sound_var.get(), "native": self.native_var.get()}
+                   "sound": self.sound_var.get(), "native": self.native_var.get(),
+                   "speech": self.speech_var.get()}
         try:
             for field, var in self.setting_vars.items():
                 updates[field] = float(var.get()) if field == "tolerance" else int(var.get())
@@ -1171,16 +1215,41 @@ class App:
             return
         self.notify([{"code": "sh600000", "name": "弹窗测试（模拟）", "signal": "moneybag",
                       "change_percent": 1.25,
-                      "detail": "这是分时买入的模拟提醒，用于验证弹窗与提示音，不是真实股票信号。"}])
+                      "detail": "这是分时买入的模拟提醒，用于验证弹窗、提示音和语音播报，不是真实股票信号。"}])
+
+    def speak_signal(self, text):
+        if self.closing or not self.config["speech"]:
+            return
+        powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        volume = self.config["speech_volume"]
+        rate = SPEECH_RATES[self.config["speech_speed"]]
+        command = (f"$voice = New-Object -ComObject SAPI.SpVoice; "
+                   f"$voice.Volume = {volume}; $voice.Rate = {rate}; "
+                   "$voice.Speak($env:ASHAREWATCH_SPEECH, 0)")
+        try:
+            subprocess.run(
+                [str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],
+                env={**os.environ, "ASHAREWATCH_SPEECH": text}, timeout=60,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+            )
+        except (OSError, subprocess.SubprocessError):
+            traceback.print_exc()
 
     def notify(self, events):
-        title = f"A 股盯盘 · {len(events)} 条信号" if len(events) > 1 else f"{events[0]['name']} {SIGNALS[events[0]['signal']]}"
+        title = f"A 股盯盘 · {len(events)} 条信号"
         rows = []
         for event in events:
-            heading = f"{event['code']} {event['name']} · {SIGNALS[event['signal']]}"
+            name = event["name"].strip()
+            if not name or name.lower() in {event["code"].lower(), event["code"][-6:]}:
+                name = "未知股票"
             change, tag = notification_change(event)
-            rows.append((heading, change, tag, event["detail"]))
-        lines = [f"{heading}  {change}\n{detail}" for heading, change, _, detail in rows]
+            rows.append((name, SIGNALS[event["signal"]], change, tag, event["detail"]))
+        lines = [f"{name} · {signal}  {change}\n{detail}"
+                 for name, signal, change, _, detail in rows]
+        if self.config["speech"] and os.name == "nt":
+            speech = "。".join(f"{name}，{signal}" for name, signal, *_ in rows)
+            self.speech_executor.submit(self.speak_signal, speech)
         if self.config["sound"] and os.name == "nt":
             import winsound
             winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
@@ -1189,7 +1258,6 @@ class App:
                 self.notifier.notify(title, "\n".join(lines))
             except OSError as error:
                 self.log("系统通知", "", "", str(error))
-            return
 
         # 单个卡片展示多股票批次；保留最多三个卡片，不无限堆积弹窗。
         if len(self.popups) >= 3:
@@ -1237,32 +1305,39 @@ class App:
         scrollbar = ttk.Scrollbar(body, orient="vertical")
         content = tk.Text(body, wrap="word", background=WHITE, foreground=REGULAR,
                           font=("Microsoft YaHei UI", 10), relief="flat", highlightthickness=0,
-                          yscrollcommand=scrollbar.set)
+                          cursor="arrow", takefocus=False, yscrollcommand=scrollbar.set)
         scrollbar.configure(command=content.yview)
         scrollbar.pack(side="right", fill="y")
         content.pack(side="left", fill="both", expand=True)
         content.tag_configure("up", foreground="#d93025")
         content.tag_configure("down", foreground="#008542")
-        for heading, change, tag, detail in rows[:5]:
-            content.insert("end", f"{heading}  ")
+        for name, signal, change, tag, detail in rows[:5]:
+            content.insert("end", name, tag)
+            content.insert("end", f" · {signal}  ")
             content.insert("end", change, tag)
             content.insert("end", f"\n{detail}\n\n")
         if summary:
             content.insert("end", summary)
         content.configure(state="disabled")
         # 工作区排除任务栏；多显示器使用主显示器工作区。
+        left, top = 0, 0
         right, bottom = self.root.winfo_screenwidth(), self.root.winfo_screenheight() - 46
         if os.name == "nt":
             from ctypes import wintypes
             rect = wintypes.RECT()
             if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
-                right, bottom = rect.right, rect.bottom
-        width, height = min(width, right - 36), min(height, bottom - 36)
-        x, y = right - width - 18, max(0, bottom - height - 18 - len(self.popups) * 65)
-        popup.geometry(f"{width}x{height}+{max(0, x)}+{y}")
+                left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
+        width, height = min(width, right - left - 36), min(height, bottom - top - 36)
+        x = left + 18 if self.config["popup_position"] == "左下角" else right - width - 18
+        y = max(top, bottom - height - 18 - len(self.popups) * 65)
+        popup.positionfrom("program")
+        geometry = f"{width}x{height}+{x}+{y}"
+        popup.geometry(geometry)
         self.popups.append(popup)
         self.popup_timers[popup] = self.root.after(self.config["duration"] * 1000, dismiss)
-        popup.deiconify()
+        show_alert_window(popup)
+        # Windows can replace the requested position when mapping a new window.
+        popup.geometry(geometry)
         popup.update_idletasks()
         last_size = (popup.winfo_width(), popup.winfo_height())
 
@@ -1334,6 +1409,7 @@ class App:
         self.root.after_cancel(self.history_timer)
         for timer in self.popup_timers.values():
             self.root.after_cancel(timer)
+        self.speech_executor.shutdown(wait=False, cancel_futures=True)
         self.notifier.dispose()
         try:
             atomic_json(self.state_path, self.gate.state)
