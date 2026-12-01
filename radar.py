@@ -203,6 +203,8 @@ def run_radar(code, data_dir, session=None, parent_pid=None, test_report=None):
         try:
             window.evaluate_js("document.head.insertAdjacentHTML('beforeend', '<style>#status{display:block!important;flex-basis:100%;margin-top:6px}</style>')")
             if test_report:
+                # 模拟北京时间 15:05，验证休市时打开窗口仍会查询一次。
+                window.evaluate_js("Date.now=()=>Date.UTC(2026,11,1,7,5)")
                 window.evaluate_js("""window.radarRequests=[]; window.fetch=(url, options)=>{
                     radarRequests.push(url);
                     return Promise.resolve({ok:true,json:()=>Promise.resolve(url.includes('mainMonitorDetail') ?
@@ -320,6 +322,11 @@ def run_radar(code, data_dir, session=None, parent_pid=None, test_report=None):
                     time.sleep(.05)
                 raise AssertionError("雷达自动刷新等待超时：" + str(page_state()))
 
+            closed_state = page_state()
+            time.sleep(1.2)
+            assert closed_state["queries"] == 1 and page_state()["queries"] == 1, page_state()
+            # 切换到北京时间工作日 10:00，验证恢复自动刷新。
+            window.evaluate_js("Date.now=()=>Date.UTC(2026,11,1,2);scheduleRadarRefresh()")
             first_refresh = page_state()
             refreshed = wait_page(lambda state: state["queries"] >= first_refresh["queries"] + 2 and not state["busy"])
             assert refreshed["interval"] == 1000 and refreshed["lhb"] == first_refresh["lhb"], refreshed

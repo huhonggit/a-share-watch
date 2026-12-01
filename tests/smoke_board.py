@@ -60,6 +60,11 @@ def smoke():
                 app.poll()
                 pump(root, lambda: not app.busy)
                 assert len(app.popups) == 1
+                popup = app.popups[0]
+                content = next(widget for child in popup.winfo_children()
+                               for widget in child.winfo_children() if isinstance(widget, tk.Text))
+                popup_text = content.get("1.0", "end-1c")
+                assert "价格" in popup_text and "指标：" not in popup_text
                 rows = [row for row in app.history_store.load() if row.get("event")]
                 assert len(rows) == 1 and rows[0]["signal"] == "起爆（分时）(抓板)"
                 event = rows[0]["event"]

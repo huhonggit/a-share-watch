@@ -16,6 +16,7 @@ import traceback
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
+from datetime import timedelta
 from pathlib import Path
 from tkinter import ttk
 from ui_theme import (BG, WHITE, PRIMARY, TEXT, REGULAR, MUTED, LINE,
@@ -836,7 +837,8 @@ class App:
         self.start_button.configure(text="停止盯盘", style="Danger.TButton", state="normal")
         self.status_var.set("正在获取行情；分时首次建立基线，日线检查当日信号。")
         self.log("运行", "", "", "已开始盯盘：公开行情，多线程获取")
-        self.poll()
+        # 启动先获取一轮，后续定时轮询再按休市时段暂停。
+        self.poll(manual=True)
 
     def stop(self):
         self.cancel_auto_start()
@@ -866,6 +868,19 @@ class App:
             return
         if not self.running and not manual:
             return
+        if not manual:
+            now = china_now()
+            resume = now.replace(hour=10, minute=0, second=0, microsecond=0)
+            close = now.replace(hour=15, minute=5, second=0, microsecond=0)
+            if now.weekday() >= 5 or not resume <= now < close:
+                if now >= close:
+                    resume += timedelta(days=1)
+                while resume.weekday() >= 5:
+                    resume += timedelta(days=1)
+                delay = math.ceil((resume - now).total_seconds() * 1000)
+                self.timer = self.root.after(delay, self.poll)
+                self.status_var.set(f"自动轮询已暂停，将于北京时间 {resume:%m-%d %H:%M} 恢复。")
+                return
         try:
             stamp = self.current_formula_stamp()
             if stamp != self.formula_stamp:
@@ -1244,7 +1259,11 @@ class App:
             if not name or name.lower() in {event["code"].lower(), event["code"][-6:]}:
                 name = "未知股票"
             change, tag = notification_change(event)
-            rows.append((name, SIGNALS[event["signal"]], change, tag, event["detail"]))
+            detail = event["detail"]
+            indicator_file = event.get("indicator", {}).get("indicator_file")
+            if indicator_file:
+                detail = detail.replace(f"；指标：{indicator_file}", "", 1)
+            rows.append((name, SIGNALS[event["signal"]], change, tag, detail))
         lines = [f"{name} · {signal}  {change}\n{detail}"
                  for name, signal, change, _, detail in rows]
         if self.config["speech"] and os.name == "nt":

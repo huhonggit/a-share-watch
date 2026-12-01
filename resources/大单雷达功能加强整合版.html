@@ -514,8 +514,33 @@ function parseMoneyYuan(v){
    - CORS：响应头 Access-Control-Allow-Origin:* → 用 fetch 直连（该接口不支持 JSONP 回调）。
    - 字段：list[]={ctime 时间, nature 性质, volume "NNN手", avgprice 价, money 金额(元)}；
             title={stockcode, stockname, mainbuy, mainsell, istrade}。 */
+function radarResumeDelay(now){
+  var china = new Date(now + 8 * 3600000);
+  var day = china.getUTCDay();
+  var resume = new Date(china);
+  resume.setUTCHours(10, 0, 0, 0);
+  var close = new Date(china);
+  close.setUTCHours(15, 5, 0, 0);
+  if(day >= 1 && day <= 5 && china >= resume && china < close) return 0;
+  if(china >= close) resume.setUTCDate(resume.getUTCDate() + 1);
+  while(resume.getUTCDay() === 0 || resume.getUTCDay() === 6){
+    resume.setUTCDate(resume.getUTCDate() + 1);
+  }
+  return resume - china;
+}
+
+function scheduleRadarRefresh(){
+  clearTimeout(RADAR_REFRESH_TIMER);
+  RADAR_REFRESH_TIMER = setTimeout(function(){
+    if(!AUTO_REFRESH_ENABLED) return;
+    if(!radarResumeDelay(Date.now())) query(true);
+    scheduleRadarRefresh();
+  }, radarResumeDelay(Date.now()) || RADAR_REFRESH_MS);
+}
+
 function pauseRadarRefresh(){
   AUTO_REFRESH_ENABLED = false;
+  clearTimeout(RADAR_REFRESH_TIMER);
   ++QUERY_SEQ;
   if(QUERY_CTL){ try{ QUERY_CTL.abort(); }catch(e){} }
   QUERY_CTL = null;
@@ -529,7 +554,10 @@ function query(automatic){
   var code = automatic ? STOCK : document.getElementById('codeInput').value.trim();
   if(!/^\d{6}$/.test(code)){ setStatus('请输入 6 位股票代码'); return; }
   STOCK = code;
-  AUTO_REFRESH_ENABLED = true;
+  if(!AUTO_REFRESH_ENABLED){
+    AUTO_REFRESH_ENABLED = true;
+    scheduleRadarRefresh();
+  }
   /* 龙虎榜联动：版面内手动换股（输入代码回车 / 点查询按钮）时，
      无条件同步拉取该股真实龙虎榜数据，确保无论当前显示哪个视图，龙虎榜都跟随新代码更新。
      （与通达信联动换股走同一入口 query，仅此处拉一次，不重复） */
@@ -1568,14 +1596,7 @@ function loadLhb(code,date){
   window.addEventListener('hashchange', watchTdxLink);
   /* 兜底轮询：覆盖 token 替换不触发 hashchange；页面隐藏时跳过、间隔放宽，避免后台空转占资源 */
   setInterval(function(){ if(!document.hidden) watchTdxLink(); }, 2000);
-  /* 每秒拉取当前股票的大单，原请求未结束则跳过，避免不断取消慢请求。 */
-  RADAR_REFRESH_TIMER = setInterval(function(){
-    if(AUTO_REFRESH_ENABLED) query(true);
-  }, RADAR_REFRESH_MS);
-  window.addEventListener('beforeunload', function(){
-    clearInterval(RADAR_REFRESH_TIMER);
-    pauseRadarRefresh();
-  });
+  window.addEventListener('beforeunload', pauseRadarRefresh);
 
   /* 打开时地址栏已带码（通达信内嵌浏览器打开本页）→ 自动跟随并加载该股 */
   var initCode = tdxStockFromUrl();
