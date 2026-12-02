@@ -10,9 +10,9 @@ class PollScheduleTests(unittest.TestCase):
     def test_closed_hours_schedule_one_wakeup_without_loading_formulas(self):
         china = timezone(timedelta(hours=8))
         for now, hours in (
-            (datetime(2026, 12, 1, 9, tzinfo=china), 1),
-            (datetime(2026, 12, 1, 15, 5, tzinfo=china), 18 + 55 / 60),
-            (datetime(2026, 12, 4, 15, 5, tzinfo=china), 66 + 55 / 60),
+            (datetime(2026, 12, 1, 9, 29, tzinfo=china), 1 / 60),
+            (datetime(2026, 12, 1, 15, 5, tzinfo=china), 18 + 25 / 60),
+            (datetime(2026, 12, 4, 15, 5, tzinfo=china), 66 + 25 / 60),
         ):
             with self.subTest(now=now), patch("app.china_now", return_value=now):
                 app = SimpleNamespace(closing=False, timer=None, busy=False, running=True,
@@ -24,9 +24,9 @@ class PollScheduleTests(unittest.TestCase):
 
     def test_open_boundary_and_manual_refresh_reach_formula_check(self):
         china = timezone(timedelta(hours=8))
-        for hour, manual in ((10, False), (9, True)):
-            with self.subTest(hour=hour, manual=manual), patch(
-                "app.china_now", return_value=datetime(2026, 12, 1, hour, tzinfo=china)
+        for hour, minute, manual in ((9, 30, False), (9, 0, True)):
+            with self.subTest(hour=hour, minute=minute, manual=manual), patch(
+                "app.china_now", return_value=datetime(2026, 12, 1, hour, minute, tzinfo=china)
             ):
                 app = SimpleNamespace(closing=False, timer=None, busy=False, running=True,
                                       root=Mock(), status_var=Mock(), stop=Mock(),

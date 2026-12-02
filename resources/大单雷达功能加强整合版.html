@@ -518,7 +518,7 @@ function radarResumeDelay(now){
   var china = new Date(now + 8 * 3600000);
   var day = china.getUTCDay();
   var resume = new Date(china);
-  resume.setUTCHours(10, 0, 0, 0);
+  resume.setUTCHours(9, 30, 0, 0);
   var close = new Date(china);
   close.setUTCHours(15, 5, 0, 0);
   if(day >= 1 && day <= 5 && china >= resume && china < close) return 0;

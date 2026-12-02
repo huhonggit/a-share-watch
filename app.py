@@ -870,7 +870,7 @@ class App:
             return
         if not manual:
             now = china_now()
-            resume = now.replace(hour=10, minute=0, second=0, microsecond=0)
+            resume = now.replace(hour=9, minute=30, second=0, microsecond=0)
             close = now.replace(hour=15, minute=5, second=0, microsecond=0)
             if now.weekday() >= 5 or not resume <= now < close:
                 if now >= close:

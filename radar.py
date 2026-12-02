@@ -325,8 +325,8 @@ def run_radar(code, data_dir, session=None, parent_pid=None, test_report=None):
             closed_state = page_state()
             time.sleep(1.2)
             assert closed_state["queries"] == 1 and page_state()["queries"] == 1, page_state()
-            # 切换到北京时间工作日 10:00，验证恢复自动刷新。
-            window.evaluate_js("Date.now=()=>Date.UTC(2026,11,1,2);scheduleRadarRefresh()")
+            # 切换到北京时间工作日 09:30，验证恢复自动刷新。
+            window.evaluate_js("Date.now=()=>Date.UTC(2026,11,1,1,30);scheduleRadarRefresh()")
             first_refresh = page_state()
             refreshed = wait_page(lambda state: state["queries"] >= first_refresh["queries"] + 2 and not state["busy"])
             assert refreshed["interval"] == 1000 and refreshed["lhb"] == first_refresh["lhb"], refreshed
