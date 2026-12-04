@@ -11,6 +11,7 @@ import traceback
 from contextlib import ExitStack
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 from app_paths import bundled_formula_paths, resource_path
 from engine import CHINA, atomic_json, china_now
@@ -138,21 +139,28 @@ def run_self_test(report_path):
                     and "分时低吸" in app.history_filter_checks and "庄" not in app.history_filter_checks,
                     "分时低吸信号名称未更新")
             report["checks"]["renamed_intraday_dip_signal"] = True
-            require(app.notifier.added and root.winfo_width() == app.initial_size[0]
-                    and root.winfo_height() == app.initial_size[1], "初始窗口尺寸或常驻托盘不正确")
+            require(root.winfo_width() == app.initial_size[0]
+                    and root.winfo_height() == app.initial_size[1], "初始窗口尺寸不正确")
             require(app.initial_size[0] == min(round(min(1120, max(800, root.winfo_screenwidth() - 80)) * 1.3), root.maxsize()[0])
                     and app.initial_size[1] == min(round(min(810, max(540, root.winfo_screenheight() - 100)) * 1.3), root.maxsize()[1]),
                     "默认窗口未增加 30% 或未限制在屏幕范围")
-            app.hide_to_tray()
-            root.update()
-            require(root.state() == "withdrawn" and not app.closing and app.notifier.added, "关闭窗口未隐藏到托盘")
-            app.notifier.user.PostMessageW(app.notifier.hwnd, app.notifier.CALLBACK, 1, 0x203)
-            deadline = time.monotonic() + 2
-            while root.state() != "normal" and time.monotonic() < deadline:
+            if app.notifier.added:
+                app.hide_to_tray()
                 root.update()
-                time.sleep(0.01)
-            require(root.state() == "normal", "托盘双击未恢复窗口")
-            report["checks"]["larger_window_with_screen_limit_and_persistent_tray"] = True
+                require(root.state() == "withdrawn" and not app.closing and app.notifier.added, "关闭窗口未隐藏到托盘")
+                app.notifier.user.PostMessageW(app.notifier.hwnd, app.notifier.CALLBACK, 1, 0x203)
+                deadline = time.monotonic() + 2
+                while root.state() != "normal" and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(0.01)
+                require(root.state() == "normal", "托盘双击未恢复窗口")
+                report["checks"]["larger_window_with_screen_limit_and_persistent_tray"] = True
+            else:
+                require(root.state() == "normal" and not app.closing, "无托盘时主窗口不可用")
+                with patch.object(app.notifier, "ensure_visible", side_effect=OSError), patch.object(app, "close") as close:
+                    app.hide_to_tray()
+                    close.assert_called_once_with()
+                report["checks"]["startup_without_system_tray"] = True
             app.setting_vars["interval"].set("1")
             require(app.read_settings() and app.config["interval"] == 1, "不支持一秒轮询")
             report["checks"]["one_second_interval"] = True
@@ -195,7 +203,6 @@ def run_self_test(report_path):
             # 隔离自检也导入真实公开适配器，检查打包包含新模块；不访问外部服务。
             from public_market import PublicMarket
             from market_http import TencentGateway
-            from unittest.mock import patch
             quote = [""] * 35
             for index, value in {1: "公开适配自检", 2: "000628", 3: "10", 4: "10", 5: "9.8",
                                  30: "20200103100130", 33: "11", 34: "9"}.items():
@@ -339,8 +346,8 @@ def run_self_test(report_path):
                         and any(name.startswith("daily-quote") for name in workers), "多线程行情轮询失败")
                 app.stop()
                 require(len(pools.call_args_list) == 2
-                        and all(call.kwargs["max_workers"] == 1 for call in pools.call_args_list),
-                        "线程数未按启用股票数量限制")
+                        and all(call.kwargs["max_workers"] == 32 for call in pools.call_args_list),
+                        "线程池上限未使用 CPU 逻辑核心数")
             report["checks"]["independent_minute_and_daily_worker_pools"] = True
             check_time = today.replace(hour=10, minute=0, second=30)
             # 工作日固定样本用于验证信号与日内去重，不产生真实股票预警。
@@ -463,7 +470,7 @@ def run_self_test(report_path):
                      "change_percent": 1.25, "detail": "独立 EXE 的模拟弹窗测试。"}
             app.config["native"] = True
             app.notify([event])
-            require(not app.popups and app.notifier.added, "系统通知模式错误")
+            require(bool(app.popups), "提醒弹窗未显示")
             app.config["native"] = False
             app.notify([event])
             root.update()

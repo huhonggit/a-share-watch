@@ -224,8 +224,8 @@ class WindowsTray:
         try:
             self.ensure_visible()
         except OSError:
-            self.dispose()
-            raise
+            # Explorer may be absent or still starting. Retry on demand or TaskbarCreated.
+            pass
         self.timer = root.after(80, self.dispatch)
 
     def ensure_visible(self):

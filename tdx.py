@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 import math
-import os
 import struct
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from engine import CHINA, Snapshot, china_now, fetch_snapshot, normalize_code
+from tdx_watchlist import candidate_tdx_roots
 from tdx_cache import directory_info, read_cache_snapshot
 
 SOURCES = {"public": "公开分时", "tdx": "通达信本地行情"}
@@ -27,16 +27,7 @@ def vipdoc_directory(directory):
 
 
 def detect_tdx_directory():
-    candidates = []
-    if os.environ.get("TDX_HOME"):
-        candidates.append(Path(os.environ["TDX_HOME"]))
-    for drive in ("C:/", "D:/"):
-        for name in ("new_tdx", "tdx", "通达信", "TdxW"):
-            candidates.append(Path(drive) / name)
-        parent = Path(drive) / "XNG"
-        if parent.is_dir():
-            candidates.extend(sorted(parent.iterdir()))
-    for candidate in candidates:
+    for candidate in candidate_tdx_roots():
         try:
             vipdoc_directory(candidate)
             return str(candidate)

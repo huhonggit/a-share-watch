@@ -33,7 +33,7 @@ def smoke():
         app = App(root, path, auto_start=False)
         try:
             root.update()
-            assert app.formula.board is not None and app.config["settings_version"] == 10
+            assert app.formula.board is not None and app.config["settings_version"] == 11
             assert set(app.config["signals"]) == {"moneybag", *BOARD_SIGNALS}
             assert "主力扫板" not in app.history_filter_vars
             assert not app.history_filter_vars["主力扫板(抓板)"].get()

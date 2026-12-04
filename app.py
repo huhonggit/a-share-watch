@@ -14,27 +14,26 @@ import threading
 import time
 import traceback
 import tkinter as tk
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
-from tkinter import ttk
+from tkinter import filedialog, ttk
 from ui_theme import (BG, WHITE, PRIMARY, TEXT, REGULAR, MUTED, LINE,
                       SUCCESS, WARNING, DANGER, ElementCheckbutton, apply_theme, dialogs as messagebox)
 
 from engine import (AlertGate, BOARD_SIGNALS, Formula, SIGNALS, atomic_json, canonical_signal_label, china_now,
                     fetch_snapshot, is_fresh, normalize_code, truth)
+from tdx_watchlist import WATCHLIST, detect_watchlist_root, read_watchlist
 from stock_picker import StockPicker
 from stock_table import STOCK_ROW_HEIGHT, StockTable
 from bordered_table import BorderedTreeview
 from radar import RadarLauncher
 from stock_search import StockSearch
-from app_paths import default_daily_formula_paths, default_formula_paths, persistent_icon_path, resource_path
-from daily import DAILY_SIGNALS, ZXNH_PERIOD, DailyAlertGate, DailyFormula, DailyProvider, daily_is_fresh
+from app_paths import DATA_DIR, prepare_data_directory, default_daily_formula_paths, default_formula_paths, persistent_icon_path, resource_path
+from daily import DAILY_SIGNALS, GOLDEN_AMOUNT_SIGNALS, GOLDEN_EXTRA_SIGNALS, ZXNH_PERIOD, DailyAlertGate, DailyFormula, DailyProvider, daily_is_fresh
 from history_store import HistoryStore
 from windows_shell import TaskbarIdentity, WindowsTray, fit_initial_window, normalize_window_size, show_alert_window
 
-DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "AShareWatch"
 STOCK_COLUMNS = (
     ("code", "代码", 85), ("name", "股票 / 备注", 110), ("sparkline", "分时简图", 220), ("enabled", "监控", 100),
     ("price", "价格", 140), ("opening", "开盘价", 140), ("change", "当日涨幅", 140),
@@ -42,8 +41,8 @@ STOCK_COLUMNS = (
     ("status", "状态", 155), ("daily", "日线信号 / 数据日期", 230),
 )
 DEFAULTS = {
-    "settings_version": 10, "stocks": [], "signals": list(SIGNALS),
-    "data_source": "public",
+    "settings_version": 11, "stocks": [], "signals": list(SIGNALS),
+    "data_source": "public", "tdx_watchlist_root": "",
     "interval": 20, "cooldown": 180, "tolerance": 0.3, "duration": 12,
     "sound": True, "native": True, "speech": False,
     "speech_volume": 100, "speech_speed": "1",
@@ -150,9 +149,15 @@ class App:
                     if key not in self.config["signals"])
             if config.get("settings_version", 1) < 10 and isinstance(self.config["signals"], list):
                 self.config["signals"].extend(key for key in BOARD_SIGNALS if key not in self.config["signals"])
-            self.config["settings_version"] = 10
+            if config.get("settings_version", 1) < 11 and isinstance(self.config["signals"], list):
+                self.config["signals"].extend(key for key in GOLDEN_EXTRA_SIGNALS if key not in self.config["signals"])
+            self.config["settings_version"] = 11
             self.config["data_source"] = "public"
-            self.config.pop("tdx_dir", None)
+            legacy_tdx_root = self.config.pop("tdx_dir", "")
+            if not self.config["tdx_watchlist_root"] and isinstance(legacy_tdx_root, str):
+                self.config["tdx_watchlist_root"] = legacy_tdx_root
+            if not isinstance(self.config["tdx_watchlist_root"], str):
+                self.config["tdx_watchlist_root"] = ""
             self.config.pop("tdx_auto_refresh", None)
             self.config.pop("formula", None)
             self.config.pop("history_height", None)
@@ -172,14 +177,17 @@ class App:
         except (ValueError, TypeError) as error:
             state = {}
             self.startup_errors.append(f"去重状态重建：{error}")
+        self.saved_signal_state = copy.deepcopy(state)
+        self.state_save_timer = None
         self.gate = AlertGate(state)
         self.daily_gate = DailyAlertGate(self.gate.state)
         self.daily_provider = DailyProvider()
         self.daily_status = {}
         self.poll_cancel = threading.Event()
-        self.poll_started = 0.0
+        self.quote_pools = {}
+        self.pending_quotes = {}
         self.messages = queue.Queue()
-        self.running, self.busy, self.generation = False, False, 0
+        self.running, self.generation = False, 0
         self.timer = None
         self.auto_start_timer = None
         self.closing = False
@@ -215,6 +223,8 @@ class App:
         self.build_ui()
         self.load_more_history()
         self.notifier = WindowsTray(root, self.show_window, self.close, icon_path=root._app_icon_path)
+        if os.name == "nt" and not self.notifier.added:
+            self.startup_errors.append("系统托盘暂不可用，主窗口仍可正常使用。")
         self.load_formula()
         self.refresh_stocks()
         self.drain_timer = self.root.after(150, self.drain)
@@ -330,6 +340,10 @@ class App:
         ttk.Button(toolbar, text="编辑", command=self.edit_stock).pack(side="left", padx=3)
         ttk.Button(toolbar, text="启用 / 暂停", command=self.toggle_stock).pack(side="left", padx=3)
         ttk.Button(toolbar, text="删除", command=self.remove_stock).pack(side="left", padx=3)
+        import_bar = ttk.Frame(group)
+        import_bar.pack(fill="x", pady=(0, 8))
+        ttk.Button(import_bar, text="导入通达信自选", command=self.import_tdx_watchlist).pack(side="left")
+        ttk.Button(import_bar, text="设置通达信目录", command=self.configure_tdx_watchlist).pack(side="left", padx=6)
         columns = tuple(key for key, _, _ in STOCK_COLUMNS)
         table = ttk.Frame(group)
         table.pack(fill="x")
@@ -674,6 +688,56 @@ class App:
         self.picked_name = ""
         self.status_var.set(f"已添加 {code}。")
 
+    def choose_tdx_watchlist_root(self):
+        directory = filedialog.askdirectory(title="选择通达信根目录", parent=self.root, mustexist=True)
+        if not directory:
+            return None
+        root = Path(directory)
+        if not (root / WATCHLIST).is_file():
+            messagebox.showerror("目录无效", f"所选目录下未找到 {WATCHLIST}。", parent=self.root)
+            return None
+        return root
+
+    def configure_tdx_watchlist(self):
+        root = self.choose_tdx_watchlist_root()
+        if root is None:
+            return
+        previous = self.config["tdx_watchlist_root"]
+        self.config["tdx_watchlist_root"] = str(root)
+        if self.persist():
+            self.status_var.set(f"通达信目录已保存：{root}")
+        else:
+            self.config["tdx_watchlist_root"] = previous
+
+    def import_tdx_watchlist(self):
+        configured = self.config["tdx_watchlist_root"]
+        root = Path(configured) if configured else None
+        if root is None or not (root / WATCHLIST).is_file():
+            root = detect_watchlist_root()
+        if root is None:
+            self.status_var.set("未自动找到通达信自选，请选择通达信根目录。")
+            root = self.choose_tdx_watchlist_root()
+            if root is None:
+                return
+        try:
+            codes, invalid = read_watchlist(root)
+        except (OSError, ValueError) as error:
+            messagebox.showerror("导入失败", str(error), parent=self.root)
+            return
+        previous = self.config
+        existing = {stock["code"] for stock in previous["stocks"]}
+        added = [{"code": code, "name": "", "enabled": True} for code in codes if code not in existing]
+        self.config = {**previous, "tdx_watchlist_root": str(root), "stocks": previous["stocks"] + added}
+        if not self.persist():
+            self.config = previous
+            return
+        if added:
+            self.generation += 1
+            self.poll_cancel.set()
+            self.refresh_stocks()
+        self.status_var.set(f"通达信自选导入完成，新增 {len(added)} 只，已存在 {len(codes) - len(added)} 只，"
+                            f"跳过无效或不支持的记录 {invalid} 条。")
+
     def edit_stock(self):
         selected = self.stocks.selection()
         if not selected:
@@ -857,15 +921,16 @@ class App:
         if self.read_settings():
             self.poll(manual=True)
 
+    @property
+    def busy(self):
+        return bool(self.pending_quotes)
+
     def poll(self, manual=False):
         if self.closing:
             return
         if self.timer:
             self.root.after_cancel(self.timer)
             self.timer = None
-        if self.busy:
-            self.status_var.set("行情请求正在进行，请稍候。")
-            return
         if not self.running and not manual:
             return
         if not manual:
@@ -889,6 +954,7 @@ class App:
                     self.status_var.set("公式文件已变更且无法解析，盯盘已停止；请修正后重新开始。")
                     return
                 self.generation += 1
+                self.poll_cancel.set()
                 self.gate.baselines.clear()
                 self.log("公式", "", "", "已重载公式，重新建立信号基线")
         except OSError as error:
@@ -901,13 +967,14 @@ class App:
             if self.running:
                 self.timer = self.root.after(self.config["interval"] * 1000, self.poll)
             return
-        self.busy = True
-        self.poll_started = time.monotonic()
-        self.poll_cancel = threading.Event()
+        if self.running:
+            self.timer = self.root.after(self.config["interval"] * 1000, self.poll)
+        if self.poll_cancel.is_set():
+            self.poll_cancel = threading.Event()
         cancel = self.poll_cancel
         generation, formula, tolerance = self.generation, self.formula, self.config["tolerance"]
         daily_formula = self.daily_formula
-        need_daily_amount = "low_buy" in self.config["signals"] and "low_buy" not in daily_formula.unavailable
+        need_daily_amount = bool(GOLDEN_AMOUNT_SIGNALS.intersection(self.config["signals"]) - daily_formula.unavailable.keys())
         need_daily_average = "daily_escape" in self.config["signals"] and "daily_escape" not in daily_formula.unavailable
         daily_options = {}
         if need_daily_amount:
@@ -920,74 +987,73 @@ class App:
                 self.set_daily_status(code, "日线提醒未勾选")
         allow_alerts = self.running
         messages, daily_provider = self.messages, self.daily_provider
-        worker_count = min(default_quote_workers(), len(codes))
+        periods = ("minute", "daily") if check_daily else ("minute",)
 
-        def work():
-            futures = {}
-
-            def read_one(code, period):
+        def read_one(code, period):
+            try:
                 if cancel.is_set():
-                    return None
+                    return
                 if period == "daily":
                     snapshot = daily_provider.get(code, **daily_options)
                 else:
                     snapshot = fetch_snapshot(code)
                 if cancel.is_set():
-                    return None
-                calculation = (daily_formula.calculate(snapshot) if period == "daily"
-                               else formula.calculate(snapshot, tolerance))
-                return snapshot, calculation
-
-            try:
-                if cancel.is_set():
                     return
-                # 分钟与日线使用独立、有上限的线程池，单股慢分时不会堵住日线任务。
-                with ExitStack() as stack:
-                    pool = stack.enter_context(ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="minute-quote"))
-                    futures = {pool.submit(read_one, code, "minute"): (code, "minute") for code in codes}
-                    if check_daily:
-                        daily_pool = stack.enter_context(ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="daily-quote"))
-                        futures.update({daily_pool.submit(read_one, code, "daily"):
-                                        (code, "daily") for code in codes})
-                    for future in as_completed(futures):
-                        if cancel.is_set():
-                            for pending in futures:
-                                pending.cancel()
-                            break
-                        code, period = futures[future]
-                        try:
-                            result = future.result()
-                            if result is None:
-                                continue
-                            snapshot, calculation = result
-                            if period == "daily":
-                                messages.put(("daily", generation, allow_alerts, snapshot, calculation))
-                            else:
-                                messages.put(("snapshot", generation, allow_alerts, snapshot, calculation))
-                        except Exception as error:
-                            messages.put(("daily_error" if period == "daily" else "error", generation, code, str(error)))
+                if period == "daily":
+                    calculation = daily_formula.calculate(snapshot)
+                else:
+                    calculation = formula.calculate(snapshot, tolerance)
+                kind = "daily" if period == "daily" else "snapshot"
+                messages.put((kind, generation, allow_alerts, snapshot, calculation))
+            except Exception as error:
+                kind = "daily_error" if period == "daily" else "error"
+                messages.put((kind, generation, code, str(error)))
             finally:
-                messages.put(("done", generation))
+                messages.put(("done", generation, code))
 
-        threading.Thread(target=work, daemon=True, name="stock-poll").start()
+        for period in periods:
+            if period not in self.quote_pools:
+                self.quote_pools[period] = ThreadPoolExecutor(
+                    max_workers=default_quote_workers(), thread_name_prefix=f"{period}-quote")
+        for code in codes:
+            if code in self.pending_quotes:
+                continue
+            # 分时和日线都完成后，这只股票才能参加下一轮。
+            self.pending_quotes[code] = len(periods)
+            for period in periods:
+                self.quote_pools[period].submit(read_one, code, period)
+
+    def save_signal_state(self):
+        self.state_save_timer = None
+        if self.gate.state == self.saved_signal_state:
+            return
+        try:
+            atomic_json(self.state_path, self.gate.state)
+        except OSError as error:
+            self.log("存储错误", "", "", str(error))
+        else:
+            self.saved_signal_state = copy.deepcopy(self.gate.state)
 
     def drain(self):
         if self.closing:
             return
         notifications = []
+        deadline = time.monotonic() + 0.012
+        delay = 10
         try:
-            while True:
+            for _ in range(32):
+                if time.monotonic() >= deadline:
+                    break
                 message = self.messages.get_nowait()
                 kind, generation = message[:2]
                 if kind == "done":
-                    self.busy = False
-                    if self.running:
-                        delay = poll_delay(self.config["interval"], self.poll_started) if generation == self.generation else 200
-                        self.timer = self.root.after(delay, self.poll)
-                    try:
-                        atomic_json(self.state_path, self.gate.state)
-                    except OSError as error:
-                        self.log("存储错误", "", "", str(error))
+                    code = message[2]
+                    self.pending_quotes[code] -= 1
+                    if self.pending_quotes[code]:
+                        continue
+                    del self.pending_quotes[code]
+                    if self.state_save_timer is None:
+                        self.state_save_timer = self.root.after(250, self.save_signal_state)
                     continue
                 if generation != self.generation:
                     continue
@@ -1048,13 +1114,13 @@ class App:
                 state = "数据正常" if is_fresh(snapshot) else "休市或数据未更新，不弹窗"
                 self.status_var.set(f"检查于 {china_now():%H:%M:%S} · 公开分时 · 行情 {datetime_display(snapshot.quote_time)} · {state}")
         except queue.Empty:
-            pass
+            delay = 150
         except Exception as error:
             self.log("运行错误", "", "", str(error))
             self.write_error()
         if notifications:
             self.notify(notifications)
-        self.drain_timer = self.root.after(150, self.drain)
+        self.drain_timer = self.root.after(delay, self.drain)
 
     def render_snapshot(self, snapshot, support, resistance):
         code = snapshot.code
@@ -1251,13 +1317,23 @@ class App:
         except (OSError, subprocess.SubprocessError):
             traceback.print_exc()
 
+    def notification_stock_name(self, event):
+        code = event["code"]
+        placeholders = {code.lower(), code[-6:], "未知股票", ""}
+        snapshot = self.snapshots.get(code)
+        configured = next((stock["name"] for stock in self.config["stocks"] if stock["code"] == code), "")
+        for name in (event.get("name"), snapshot[0].name if snapshot else None, configured):
+            name = (name or "").strip()
+            if name.lower() not in placeholders:
+                return name
+        name = self.stock_search.name_for_code(code).strip()
+        return name if name.lower() not in placeholders else code[-6:]
+
     def notify(self, events):
         title = f"A 股盯盘 · {len(events)} 条信号"
         rows = []
         for event in events:
-            name = event["name"].strip()
-            if not name or name.lower() in {event["code"].lower(), event["code"][-6:]}:
-                name = "未知股票"
+            name = self.notification_stock_name(event)
             change, tag = notification_change(event)
             detail = event["detail"]
             indicator_file = event.get("indicator", {}).get("indicator_file")
@@ -1390,7 +1466,7 @@ class App:
             self.notifier.ensure_visible()
         except OSError as error:
             self.log("系统托盘", "", "", str(error))
-            messagebox.showerror("无法隐藏到托盘", str(error), parent=self.root)
+            self.close()
             return
         self.root.withdraw()
         self.log("运行", "", "", "主窗口已隐藏到系统托盘，盯盘继续运行；右键托盘图标可退出")
@@ -1424,10 +1500,14 @@ class App:
         self.poll_cancel.set()
         if self.timer:
             self.root.after_cancel(self.timer)
+        if self.state_save_timer is not None:
+            self.root.after_cancel(self.state_save_timer)
         self.root.after_cancel(self.drain_timer)
         self.root.after_cancel(self.history_timer)
         for timer in self.popup_timers.values():
             self.root.after_cancel(timer)
+        for pool in self.quote_pools.values():
+            pool.shutdown(wait=False, cancel_futures=True)
         self.speech_executor.shutdown(wait=False, cancel_futures=True)
         self.notifier.dispose()
         try:
@@ -1444,11 +1524,6 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] in ("--radar", "--radar-self-test"):
         from radar import main as radar_main
         raise SystemExit(radar_main(sys.argv[1:]))
-    from crash_log import install_crash_logging
-    try:
-        install_crash_logging(DATA_DIR / "crashes")
-    except OSError:
-        pass
     if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
         from runtime_check import run_self_test
         raise SystemExit(run_self_test(Path(sys.argv[2])))
@@ -1471,6 +1546,12 @@ def main():
             kernel.CloseHandle(mutex)
             ctypes.windll.user32.MessageBoxW(None, "盯盘工具已经启动，请双击系统托盘图标打开已有窗口。", "A 股盯盘", 64)
             return
+    prepare_data_directory()
+    from crash_log import install_crash_logging
+    try:
+        install_crash_logging(DATA_DIR / "crashes")
+    except OSError:
+        pass
     root = tk.Tk()
     app = App(root)
 
@@ -1491,9 +1572,12 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except Exception:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        (DATA_DIR / "startup-error.log").write_text(traceback.format_exc(), encoding="utf-8")
+    except Exception as error:
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            (DATA_DIR / "startup-error.log").write_text(traceback.format_exc(), encoding="utf-8")
+        except OSError:
+            pass
         if os.name == "nt":
-            ctypes.windll.user32.MessageBoxW(None, f"启动失败，详见 {DATA_DIR / 'startup-error.log'}", "A 股盯盘", 16)
+            ctypes.windll.user32.MessageBoxW(None, f"启动失败：{error}\n数据目录：{DATA_DIR}", "A 股盯盘", 16)
         raise

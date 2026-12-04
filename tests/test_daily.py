@@ -33,6 +33,35 @@ class DailyFormulaTests(unittest.TestCase):
     def setUpClass(cls):
         cls.formula = DailyFormula(*default_daily_formula_paths())
 
+    def test_all_golden_bull_alerts_are_available(self):
+        keys = {"golden_sell", "golden_batch_sell", "golden_batch_buy",
+                "golden_retail", "golden_main_entry", "golden_high_sell", "golden_short_attack"}
+        self.assertTrue(keys <= self.formula.formulas.keys())
+        self.assertFalse(keys & self.formula.unavailable.keys())
+
+    def test_breakthrough_drawings_map_to_daily_alerts(self):
+        from engine import drawing_arguments, read_text
+
+        _, path = default_daily_formula_paths()
+        text = read_text(path)
+        expected = {
+            "有大资金进场迹象，关注！": "daily_large_funds",
+            "逃": "daily_escape",
+            "进场": "daily_entry",
+            "★起爆点": "daily_ignition",
+            "★异动资金": "daily_unusual_entry",
+            "强势突破": "daily_main_entry",
+        }
+        drawings = {label.strip("'\"").strip(): condition
+                    for condition, _, label in drawing_arguments(text, "DRAWTEXT")}
+        self.assertEqual(drawings.keys(), expected.keys())
+        for label, condition in drawings.items():
+            key = expected[label]
+            self.assertNotIn(key, self.formula.unavailable)
+            self.assertEqual(self.formula.formulas[key][1], f"({condition})")
+        self.assertTrue(all(condition in drawings.values()
+                            for condition, _, _ in drawing_arguments(text, "DRAWICON")))
+
     def test_actual_files_and_exact_target(self):
         snapshot = sample()
         values = self.formula.calculate(snapshot)

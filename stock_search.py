@@ -210,6 +210,11 @@ class StockSearch:
                 return response[1]
         return None
 
+    def name_for_code(self, code):
+        with self.lock:
+            stock = self.cached.get(code) or self.bundled.get(code)
+        return stock.name if stock else ""
+
     def matching_codes(self, query):
         """记录筛选使用完整本地候选集，不受输入框 12 条上限影响，也不联网。"""
         query = query.strip()

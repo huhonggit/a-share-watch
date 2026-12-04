@@ -25,11 +25,23 @@ def china_now():
 INTRADAY_ENGINE_VERSION = "dynainfo11-constant-v1"
 
 
+GOLDEN_EXTRA_SIGNALS = {
+    "golden_sell": "卖（日线）",
+    "golden_batch_sell": "分批卖出（日线）",
+    "golden_batch_buy": "分批买入（日线）",
+    "golden_retail": "散户（日线）",
+    "golden_main_entry": "主力进场（日线）",
+    "golden_high_sell": "高卖（日线）",
+    "golden_short_attack": "短线出击（日线）",
+}
+
+
 SIGNALS = {
     "accumulate": "吸筹", "dealer": "分时低吸", "institution": "机构",
     "moneybag": "分时买入",
     "support": "接近支撑", "pressure": "压 / 接近阻力",
     "support_break": "跌破支撑", "resistance_break": "突破阻力",
+    **GOLDEN_EXTRA_SIGNALS,
     "golden_bull": "金牛爆起（日线）", "daily_entry": "进场（日线）",
     "low_buy": "低买（日线）",
     "batch_sell": "分批出货（日线）", "daily_escape": "逃（日线）",
@@ -147,7 +159,7 @@ def drawing_arguments(text, function):
         yield split_args(text[start:end - 1])
 
 
-TOKEN = re.compile(r"\s*(?:(\d+(?:\.\d*)?|\.\d+)|([\w\u4e00-\u9fff]+)|(>=|<=|<>|!=|[+*/(),<>=\-])|('[^']*'|\"[^\"]*\"))")
+TOKEN = re.compile(r"\s*(?:(\d+(?:\.\d*)?|\.\d+)|([\w\u4e00-\u9fff]+(?:\.[A-Za-z_]\w*)?)|(>=|<=|<>|!=|[+*/(),<>=\-])|('[^']*'|\"[^\"]*\"))")
 PRECEDENCE = {"OR": 1, "AND": 2, "=": 3, "!=": 3, "<>": 3,
               ">": 3, "<": 3, ">=": 3, "<=": 3, "+": 4, "-": 4, "*": 5, "/": 5}
 

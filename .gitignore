@@ -2,5 +2,6 @@ __pycache__/
 *.pyc
 .test-output/
 .build-venv/
+.build-venv313/
 .build/
 dist/
