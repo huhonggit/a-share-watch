@@ -16,10 +16,11 @@ from market_http import GATEWAY
 
 GOLDEN_AMOUNT_SIGNALS = {"low_buy", "golden_high_sell"}
 
-DAILY_SIGNALS = {**GOLDEN_EXTRA_SIGNALS, "golden_bull": "金牛爆起（日线）", "daily_entry": "进场（日线）", "low_buy": "低买（日线）",
-                 "batch_sell": "分批出货（日线）", "daily_escape": "逃（日线）",
-                 "daily_ignition": "起爆点（日线）", "daily_unusual_entry": "异动进场（日线）",
-                 "daily_main_entry": "强势突破（日线）", "daily_large_funds": "有大资金进场迹象（日线）"}
+DAILY_SIGNALS = {**GOLDEN_EXTRA_SIGNALS, "golden_bull": "金牛爆起（日线）",
+                 "low_buy": "低买（日线）", "batch_sell": "分批出货（日线）"}
+RETIRED_DAILY_SIGNALS = {"daily_entry", "daily_escape", "daily_ignition",
+                                "daily_unusual_entry", "daily_main_entry", "daily_large_funds",
+                         "golden_trend_up", "golden_trend_down"}
 ZXNH_PERIOD = 34
 ZXNH_LOW_ZONE = 0.35
 ZXNH_APPROX_VERSION = "rolling-linear-channel-v1"
@@ -112,53 +113,42 @@ class DailySignals(dict):
 
 
 class DailyFormula:
-    def __init__(self, golden_path, entry_path):
+    def __init__(self, golden_path):
         self.formulas = {}
         self.unavailable = {}
-        self.uses_zxnh_approximation = False
-        texts = []
-        for key, path, labels in (("golden_bull", golden_path, {"金牛暴起", "金牛爆起"}),
-                                  ("daily_entry", entry_path, {"进场"}),
-                                  ("low_buy", golden_path, {"低买"}),
-                                  ("golden_sell", golden_path, {"卖"}),
-                                  ("golden_main_entry", golden_path, {"主力进场★", "主力进场"}),
-                                  ("golden_short_attack", golden_path, {"短线出击"}),
-                                  ("golden_batch_sell", golden_path, {"分批卖出"}),
-                                  ("golden_batch_buy", golden_path, {"分批买入"}),
-                                  ("golden_retail", golden_path, {"散户"}),
-                                  ("golden_high_sell", golden_path, {"高卖Q"}),
-                                  ("batch_sell", golden_path, {"分批出货"}),
-                                  ("daily_escape", entry_path, {"逃"}),
-                                  ("daily_ignition", entry_path, {"起爆点", "★起爆点"}),
-                                  ("daily_unusual_entry", entry_path, {"异动进场", "★异动资金", "异动资金"}),
-                                  ("daily_main_entry", entry_path, {"强势突破"}),
-                                  ("daily_large_funds", entry_path, {"有大资金进场迹象", "有大资金进场迹象，关注！"})):
-            text = read_text(path)
-            clean = re.sub(r"\{.*?\}", "", text, flags=re.S)
-            # 精确匹配标签，避免误选“有大资金进场迹象”等不同信号；绘图位置不参与计算。
-            conditions = [args[0] for args in drawing_arguments(clean, "DRAWTEXT")
-                          if len(args) == 3 and args[2].strip().strip("'\"").strip() in labels]
-            definitions = formula_definitions(clean)
-            if key in {"golden_batch_sell", "golden_batch_buy", "golden_retail"}:
-                chart = definitions.get(next(iter(labels)), "")
-                conditions = [args[0] for args in drawing_arguments(chart, "STICKLINE") if len(args) == 5]
-            if key == "golden_high_sell" and "高卖Q" in definitions:
-                conditions = ["高卖Q=80"]
-            if key == "golden_short_attack":
-                definitions.setdefault("MACD.DIF", "EMA(C,12)-EMA(C,26)")
-                definitions.setdefault("MACD.DEA", "EMA(MACD.DIF,9)")
-            if not conditions:
-                if key not in ("golden_bull", "daily_entry"):
-                    self.unavailable[key] = f"{path.name} 未找到 {DAILY_SIGNALS[key]} 的 DRAWTEXT 条件"
-                    continue
-                raise ValueError(f"{path.name} 未找到 {DAILY_SIGNALS[key]} 的 DRAWTEXT 条件")
-            self.formulas[key] = (definitions, " OR ".join(f"({x})" for x in conditions))
-            if key in GOLDEN_AMOUNT_SIGNALS and "ZXNH" not in self.formulas[key][0]:
-                self.uses_zxnh_approximation = True
-            texts.append(text)
+        text = read_text(golden_path)
+        clean = re.sub(r"\{.*?\}", "", text, flags=re.S)
+        definitions = formula_definitions(clean)
+        definitions.setdefault("MACD.DIF", "EMA(C,12)-EMA(C,26)")
+        definitions.setdefault("MACD.DEA", "EMA(MACD.DIF,9)")
+        labels = {"golden_bull": {"金牛暴起", "金牛爆起"}, "low_buy": {"低买"},
+                  "golden_sell": {"卖"}, "golden_main_entry": {"主力进场★", "主力进场"},
+                  "golden_short_attack": {"短线出击"}, "batch_sell": {"分批出货"}}
+        drawings = [(args[0], args[2].strip().strip("'\"").strip())
+                    for args in drawing_arguments(clean, "DRAWTEXT") if len(args) == 3]
+        for key, names in labels.items():
+            self.formulas[key] = [condition for condition, label in drawings if label in names]
+        for key, name in (("golden_batch_sell", "分批卖出"), ("golden_batch_buy", "分批买入"),
+                          ("golden_retail", "散户")):
+            self.formulas[key] = [args[0] for args in drawing_arguments(definitions.get(name, ""), "STICKLINE")
+                                  if len(args) == 5]
+        for key, name, condition in (
+            ("golden_high_sell", "高卖Q", "高卖Q=80"),
+            ("golden_funds_entry", "JNQ19", "JNQ19"),
+        ):
+            self.formulas[key] = [condition] if name in definitions else []
+        for key, conditions in list(self.formulas.items()):
+            if conditions:
+                self.formulas[key] = (definitions, " OR ".join(f"({x})" for x in conditions))
+            else:
+                del self.formulas[key]
+                self.unavailable[key] = f"{golden_path.name} 未找到 {DAILY_SIGNALS[key]} 的触发条件"
+        if "golden_bull" in self.unavailable:
+            raise ValueError(self.unavailable["golden_bull"])
+        self.uses_zxnh_approximation = bool(GOLDEN_AMOUNT_SIGNALS & self.formulas.keys()) and "ZXNH" not in definitions
         if self.uses_zxnh_approximation:
-            texts.append(f"ZXNH approximation: {ZXNH_APPROX_VERSION}; period={ZXNH_PERIOD}; low_zone={ZXNH_LOW_ZONE}")
-        self.digest = hashlib.sha256("\n".join(texts).encode("utf-8")).hexdigest()[:12]
+            text += f"\nZXNH approximation: {ZXNH_APPROX_VERSION}; period={ZXNH_PERIOD}; low_zone={ZXNH_LOW_ZONE}"
+        self.digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:12]
         dummy = [DailyBar((datetime(2000, 1, 1) + timedelta(days=i)).strftime("%Y%m%d"),
                           10, 11, 9, 10, 100, 100000) for i in range(100)]
         checked = self.calculate(DailySnapshot("sh600000", "校验", dummy, "20000409150000", "public", "",
@@ -173,7 +163,7 @@ class DailyFormula:
                                ("volume", ("V", "VOL")), ("amount", ("AMOUNT",))):
             values = [getattr(bar, field) for bar in snapshot.bars]
             inputs.update({alias: values for alias in aliases})
-        # 每个文件单独命名空间，只计算目标信号所依赖的变量。
+        # 只计算目标信号所依赖的变量。
         result = DailySignals()
         for key in DAILY_SIGNALS:
             try:
@@ -189,20 +179,12 @@ class DailyFormula:
                     result.context[key] = {"zxnh_mode": "approximate", "zxnh_version": ZXNH_APPROX_VERSION,
                         "zxnh_period": ZXNH_PERIOD, "zxnh_low_zone": ZXNH_LOW_ZONE,
                         **{name: approximation[name][-1] for name in ("fit", "upper", "lower", "stage_high", "stage_low")}}
-                dynamic = {}
-                if key == "daily_escape":
-                    if not math.isfinite(snapshot.current_average) or snapshot.current_average <= 0:
-                        raise ValueError(snapshot.average_error or "缺少当日真实成交均价 DYNAINFO(11)")
-                    # DYNAINFO 是即时行情常量，不把各历史日的价格或成交均价拼成历史序列。
-                    dynamic[11] = [snapshot.current_average] * len(snapshot.bars)
-                    result.context[key] = {"current_average": snapshot.current_average,
-                                           "average_time": snapshot.average_time or snapshot.quote_time}
-                values = Calculator(definitions, signal_inputs, dynamic).expression(condition)
+                values = Calculator(definitions, signal_inputs, {}).expression(condition)
                 if key in GOLDEN_AMOUNT_SIGNALS and not all(math.isfinite(value) and value >= 0 for value in inputs["AMOUNT"]):
                     raise ValueError(snapshot.amount_error or "日线缺少真实成交额 AMOUNT")
                 result[key] = values
             except ValueError as error:
-                if key in ("golden_bull", "daily_entry"):
+                if key == "golden_bull":
                     raise
                 result[key] = [math.nan] * len(snapshot.bars)
                 result.errors[key] = str(error)

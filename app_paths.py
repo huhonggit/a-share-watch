@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 FORMULA_NAMES = ("分时备份.txt", "银河分时.txt", "抓板起爆分时.txt")
-DAILY_FORMULA_NAMES = ("金牛副.txt", "突破.txt")
+DAILY_FORMULA_NAMES = ("金牛副.txt",)
 
 
 LEGACY_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "AShareWatch"

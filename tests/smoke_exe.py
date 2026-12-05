@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 
 
-FORMULA_NAMES = ("分时备份.txt", "银河分时.txt", "抓板起爆分时.txt", "金牛副.txt", "突破.txt")
+FORMULA_NAMES = ("分时备份.txt", "银河分时.txt", "抓板起爆分时.txt", "金牛副.txt")
 
 
 def create_external_formulas(directory):

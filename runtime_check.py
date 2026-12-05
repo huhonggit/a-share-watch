@@ -75,7 +75,12 @@ def run_self_test(report_path):
             directory = Path(temporary)
             today = china_now()
             settings = directory / "settings"
-            atomic_json(settings / "settings.json", dict(DEFAULTS, stocks=[], data_source="tdx", tdx_dir="removed-path", tdx_auto_refresh=True, sound=False, native=False))
+            removed_signals = ["daily_entry", "daily_escape", "daily_ignition",
+                               "daily_unusual_entry", "daily_main_entry", "daily_large_funds",
+                               "golden_trend_up", "golden_trend_down"]
+            atomic_json(settings / "settings.json", dict(DEFAULTS, stocks=[], data_source="tdx",
+                        settings_version=12, signals=list(DEFAULTS["signals"]) + removed_signals,
+                        tdx_dir="removed-path", tdx_auto_refresh=True, sound=False, native=False))
             root = tk.Tk()
             app = App(root, settings, auto_start=False)
             cleanup.callback(app.close)
@@ -86,6 +91,7 @@ def run_self_test(report_path):
             require(app.signal_all_var.get() == 1 and app.history_all_var.get() == -1
                     and not app.history_filter_vars["运行"].get(), "全选初始状态或运行记录默认筛选错误")
             original_signals = list(app.config["signals"])
+            require(not (set(removed_signals) & set(original_signals)), "旧日线信号设置未迁移")
             app.signal_all_check.invoke()
             require(not app.config["signals"] and app.signal_all_var.get() == 0, "提醒信号未全部取消")
             app.signal_all_check.invoke()
@@ -358,11 +364,11 @@ def run_self_test(report_path):
             daily_snapshot = DailySnapshot("sz000628", "自检（模拟）", bars,
                                            check_time.strftime("%Y%m%d%H%M%S"), "public", "模拟日线")
             daily_signals = app.daily_formula.calculate(daily_snapshot)
-            require(all(daily_signals[key][-1] == 1 for key in ("golden_bull", "daily_entry")), "新增日线信号计算失败")
+            require(daily_signals["golden_bull"][-1] == 1, "新增日线信号计算失败")
             gate = DailyAlertGate({})
-            original_enabled = ["golden_bull", "daily_entry"]
+            original_enabled = ["golden_bull"]
             daily_events = gate.process(daily_snapshot, daily_signals, original_enabled, check_time)
-            require(len(daily_events) == 2 and not gate.process(daily_snapshot, daily_signals, original_enabled, check_time),
+            require(len(daily_events) == 1 and not gate.process(daily_snapshot, daily_signals, original_enabled, check_time),
                     "日线信号或去重失败")
             # Windows 恢复/重绘窗口可能晚于工作线程结果；检查前先完成页签映射。
             app.tabs.select(app.watch_tab)
@@ -370,10 +376,10 @@ def run_self_test(report_path):
             deadline = time.monotonic() + 2
             while time.monotonic() < deadline:
                 root.update()
-                if all(app.signal_checks[key].winfo_ismapped() for key in ("golden_bull", "daily_entry")):
+                if all(app.signal_checks[key].winfo_ismapped() for key in ("golden_bull", "golden_funds_entry")):
                     break
                 time.sleep(0.01)
-            require(app.signal_checks["golden_bull"].winfo_ismapped() and app.signal_checks["daily_entry"].winfo_ismapped(),
+            require(app.signal_checks["golden_bull"].winfo_ismapped() and app.signal_checks["golden_funds_entry"].winfo_ismapped(),
                     f"新增日线勾选项不可见：window={root.state()} tab={app.tabs.select()}")
             report["checks"]["daily_ohlc_signals_checkboxes_and_deduplication"] = True
             require("low_buy" in app.signal_checks and app.daily_formula.uses_zxnh_approximation
@@ -387,52 +393,12 @@ def run_self_test(report_path):
                     and not (set(low_values.errors) - set(app.daily_formula.unavailable)), "完整低买公式计算失败")
             require(low_values.context["low_buy"]["zxnh_mode"] == "approximate", "未标明直线拟合近似")
             report["checks"]["low_buy_with_zxnh_approximation_and_real_amount_guard"] = True
-            for key in ("batch_sell", "daily_escape"):
-                prices = ([10 + i * 0.1 for i in range(80)] + [22] if key == "batch_sell" else
-                          [10] * 100 + [10 + i * 0.2 for i in range(1, 31)] + [15.85])
-                spread = 0.01 if key == "batch_sell" else 0.2
-                new_bars = [DailyBar((check_time - timedelta(days=len(prices) - 1 - index)).strftime("%Y%m%d"),
-                    price, price + spread, price - spread, price, 100)
-                    for index, price in enumerate(prices)]
-                snapshot = DailySnapshot("sz000628", "新信号自检", new_bars, daily_snapshot.quote_time,
-                    "public", "模拟日线", current_average=15.7 if key == "daily_escape" else prices[-1])
-                values = app.daily_formula.calculate(snapshot)
-                require(values[key][-1] == 1 and key not in values.errors, f"{key} 信号计算失败")
-                require(key in app.signal_checks and app.signal_checks[key].winfo_ismapped(), "新增信号勾选不可见")
-                gate = DailyAlertGate({})
-                require(len(gate.process(snapshot, values, [key], check_time)) == 1
-                        and not gate.process(snapshot, values, [key], check_time), "新增信号每日去重失败")
-            report["checks"]["batch_sell_and_daily_escape_signals"] = True
-            breakthrough_bars = [DailyBar((check_time - timedelta(days=130 - i)).strftime("%Y%m%d"),
-                10, 10.2, 9.8, 10, 100) for i in range(130)]
-            breakthrough_bars.append(DailyBar(check_time.strftime("%Y%m%d"), 10.8, 11, 10.6, 10.8, 600))
-            breakthrough = DailySnapshot("sz000628", "突破自检", breakthrough_bars,
-                daily_snapshot.quote_time, "public", "模拟日线", current_average=10.8)
-            breakthrough_values = app.daily_formula.calculate(breakthrough)
-            new_keys = ["daily_ignition", "daily_unusual_entry", "daily_large_funds"]
-            require(all(breakthrough_values[key][-1] == 1 and key not in breakthrough_values.errors
-                        and app.signal_checks[key].winfo_ismapped() for key in new_keys), "突破新信号计算或勾选项异常")
-            gate = DailyAlertGate({})
-            require(len(gate.process(breakthrough, breakthrough_values, new_keys, check_time)) == 3
-                    and not DailyAlertGate(dict(gate.state)).process(breakthrough, breakthrough_values, new_keys, check_time),
-                    "突破新信号去重异常")
-            strong_prices = [10] * 130 + [9.8, 10, 11.5]
-            strong_bars = [DailyBar((check_time - timedelta(days=len(strong_prices) - 1 - i)).strftime("%Y%m%d"),
-                price, price + 0.2, price - 0.2, price, 600 if i == len(strong_prices) - 1 else 100)
-                for i, price in enumerate(strong_prices)]
-            strong = DailySnapshot("sz000628", "强势突破自检", strong_bars, daily_snapshot.quote_time,
-                "public", "模拟日线", current_average=11.5)
-            strong_values = app.daily_formula.calculate(strong)
-            require("daily_main_entry" not in app.daily_formula.unavailable
-                    and "daily_main_entry" not in strong_values.errors and strong_values["daily_main_entry"][-1] == 1
-                    and app.signal_checks["daily_main_entry"].cget("text") == "强势突破（日线）"
-                    and "强势突破（日线）" in app.history_filter_checks, "强势突破计算或显示名称异常")
-            gate = DailyAlertGate({})
-            require(len(gate.process(strong, strong_values, ["daily_main_entry"], check_time)) == 1
-                    and not DailyAlertGate(dict(gate.state)).process(strong, strong_values, ["daily_main_entry"], check_time),
-                    "强势突破每日去重异常")
-            report["checks"]["breakthrough_ignition_unusual_large_funds_signals"] = True
-            report["checks"]["strong_breakout_formula_name_and_deduplication"] = True
+            from daily import DAILY_SIGNALS, RETIRED_DAILY_SIGNALS
+            require(set(DAILY_SIGNALS) <= app.signal_checks.keys()
+                    and set(DAILY_SIGNALS) == daily_signals.keys()
+                    and not (RETIRED_DAILY_SIGNALS & app.signal_checks.keys()),
+                    "日线信号勾选项异常")
+            report["checks"]["golden_daily_signals_only"] = True
             app.log("运行", "sz000628", "", "独立 EXE 日志恢复自检")
             require(not app.history_filter_vars["运行"].get()
                     and all(app.history.item(row, "values")[2] != "运行" for row in app.history.get_children()),

@@ -33,6 +33,7 @@ GOLDEN_EXTRA_SIGNALS = {
     "golden_main_entry": "主力进场（日线）",
     "golden_high_sell": "高卖（日线）",
     "golden_short_attack": "短线出击（日线）",
+    "golden_funds_entry": "资金入场（日线）",
 }
 
 
@@ -42,11 +43,8 @@ SIGNALS = {
     "support": "接近支撑", "pressure": "压 / 接近阻力",
     "support_break": "跌破支撑", "resistance_break": "突破阻力",
     **GOLDEN_EXTRA_SIGNALS,
-    "golden_bull": "金牛爆起（日线）", "daily_entry": "进场（日线）",
-    "low_buy": "低买（日线）",
-    "batch_sell": "分批出货（日线）", "daily_escape": "逃（日线）",
-    "daily_ignition": "起爆点（日线）", "daily_unusual_entry": "异动进场（日线）",
-    "daily_main_entry": "强势突破（日线）", "daily_large_funds": "有大资金进场迹象（日线）",
+    "golden_bull": "金牛爆起（日线）", "low_buy": "低买（日线）",
+    "batch_sell": "分批出货（日线）",
 }
 BOARD_SIGNALS = {
     "board_accumulate": "吸筹（抓板）", "board_sweep": "主力扫板",

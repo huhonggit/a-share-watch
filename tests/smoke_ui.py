@@ -37,7 +37,7 @@ def smoke():
         assert not app.history_filter_vars["强势突破（日线）"].get()
         assert "主力进场（日线）" not in app.history_filter_checks
         assert "daily_main_entry" not in app.daily_formula.unavailable
-        assert "golden_bull" in app.config["signals"] and "daily_entry" in app.config["signals"]
+        assert "golden_bull" in app.config["signals"] and "golden_funds_entry" in app.config["signals"]
         assert all(key in app.config["signals"] for key in ("batch_sell", "daily_escape"))
         assert app.signal_checks["batch_sell"].cget("text") == "分批出货（日线）"
         assert app.signal_checks["daily_escape"].cget("text") == "逃（日线）"
@@ -83,7 +83,7 @@ def smoke():
         app.native_check.invoke()
         saved = json.loads((path / "settings.json").read_text(encoding="utf-8"))
         assert "moneybag" not in saved["signals"]
-        assert "golden_bull" not in saved["signals"] and "daily_entry" in saved["signals"]
+        assert "golden_bull" not in saved["signals"] and "golden_funds_entry" in saved["signals"]
         assert saved["sound"] and not saved["native"]
         app.sound_check.invoke()
         app.native_check.invoke()
@@ -120,7 +120,7 @@ def smoke():
         assert restored.config["stocks"][1]["code"] == "sh600000"
         assert "dealer" not in restored.config["signals"]
         assert "moneybag" not in restored.config["signals"]
-        assert "golden_bull" not in restored.config["signals"] and "daily_entry" in restored.config["signals"]
+        assert "golden_bull" not in restored.config["signals"] and "golden_funds_entry" in restored.config["signals"]
         assert not restored.sound_var.get() and restored.native_var.get()
         assert not restored.history_filter_vars["强势突破（日线）"].get()
         restored.stocks.selection_set("sh600000")

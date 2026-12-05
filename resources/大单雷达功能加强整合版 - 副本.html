@@ -1,0 +1,1616 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-cache">
+<title>大单监控</title>
+<style>
+/* 参考截图配色：深黑底 / 暗红表头 / 红涨绿跌 / 紫成交量 / 黄金额 / 洋红水印 */
+:root{
+  --bg:#0d0d0d;
+  --panel:#111111;
+  --line:#262626;
+  --line2:#1c1c1c;
+  --head:#2a1a1a;
+  --txt:#d8d8d8;
+  --dim:#8a8a8a;
+  --red:#ff3b3b;
+  --green:#16c784;
+  --gold:#ffcc33;
+  --purple:#c95cff;
+  --active:#8b0000;
+  --view-red:#e60012;   /* 三个视图按钮激活态的大红底色 */
+}
+*{box-sizing:border-box;}
+html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);
+  font:13px/1.6 "Microsoft YaHei","PingFang SC",Arial,sans-serif;}
+body{padding:8px 10px 12px 10px;}
+
+/* 细滚动条：页面与内部滚动区统一收窄为 6px，尽量减少版面占用 */
+html,body,div{scrollbar-width:thin;scrollbar-color:#3a3a3a #0d0d0d;}
+html::-webkit-scrollbar,body::-webkit-scrollbar,
+*::-webkit-scrollbar{width:6px;height:6px;}
+html::-webkit-scrollbar-track,body::-webkit-scrollbar-track,
+*::-webkit-scrollbar-track{background:#0d0d0d;}
+html::-webkit-scrollbar-thumb,body::-webkit-scrollbar-thumb,
+*::-webkit-scrollbar-thumb{background:#3a3a3a;border-radius:3px;}
+html::-webkit-scrollbar-thumb:hover,body::-webkit-scrollbar-thumb:hover,
+*::-webkit-scrollbar-thumb:hover{background:#555;}
+
+/* ---------- 顶部工具条 ---------- */
+#bar{display:flex;align-items:center;flex-wrap:wrap;margin:0 0 10px 0;gap:0;}
+#bar input[type=text]{background:#0f0f0f;color:var(--txt);border:1px solid #333;
+  border-radius:3px;padding:4px 8px;width:96px;outline:none;margin-right:8px;}
+#bar button{background:#1a1a1a;color:#bbb;border:1px solid #333;border-radius:3px;
+  padding:4px 12px;margin-right:8px;cursor:pointer;font-size:12px;}
+#bar button:hover{color:var(--gold);border-color:#6b5b00;}
+#bar button.primary{background:var(--active);color:#fff;border-color:#a11;}
+#bar button.on{background:var(--view-red);color:#fff;border-color:#ff4d4d;}
+/* 三个视图按钮激活态：大红底(#e60012)，白字、亮红边框；提高特异性确保覆盖 #bar button.on 通用规则 */
+#bar button.on#btnStatToggle,#bar button.on#btnChart,#bar button.on#btnLhb{background:var(--view-red);color:#fff;border-color:#ff4d4d;}
+/* 右栏容器 .right 始终显示(宽50%占位不变)，只切换其内部统计数据区 .stat-body 的显隐 */
+.right > .stat-body{display:block;}
+.right.stat-collapsed > .stat-body{display:none;}
+/* 大单图表容器：紧跟右栏统计区之后，viewBox 674x274 随容器缩放；默认隐藏 */
+#chartPanel{display:none;margin-top:14px;border-top:1px solid var(--line);padding-top:8px;}
+#chartPanel.open{display:block;}
+.chart-title{color:#fff;font-size:11px;margin-bottom:4px;padding-left:2px;}
+#chart{display:block;width:100%;height:auto;background:#111;border:1px solid var(--line);}
+/* ==================== 龙虎榜面板（原版迁移，逻辑不变） ==================== */
+#lhbPanel{border:1px solid #2a2a2a;background:#000;padding:8px;display:none;}
+#lhbPanel.open{display:block;}
+#lhbPanel .lhb-head{display:flex;align-items:center;justify-content:space-between;
+  border-bottom:1px solid #222;padding-bottom:4px;margin-bottom:4px;}
+#lhbPanel .lhb-title{color:#ffb74d;font-size:15px;font-weight:700;cursor:pointer;
+  border-bottom:1px dotted #ffb74d;}
+#lhbPanel .lhb-title:hover{color:#fff;border-bottom-color:#fff;}
+#lhbPanel .lhb-date{background:#0a0a0a;color:#82b1ff;border:1px solid #2a2a2a;
+  border-radius:0;padding:2px 6px;font-size:11px;outline:none;}
+#lhbPanel .lhb-sum{color:#c9c9c9;font-size:12px;margin:3px 0;white-space:nowrap;}
+#lhbPanel .lhb-sum .v{color:#ff5252;}
+#lhbPanel .lhb-sum .c{color:#82b1ff;margin-left:12px;}
+#lhbPanel .lhb-reason{color:#9e9e9e;font-size:11px;border-left:2px solid #448aff;
+  padding-left:6px;margin:3px 0;line-height:1.4;}
+#lhbPanel .lhb-totals{color:#e0e0e0;font-size:12px;margin:4px 0 2px;white-space:nowrap;}
+#lhbPanel .lhb-totals .b{color:#ff5252;} #lhbPanel .lhb-totals .s{color:#00e676;}
+#lhbPanel .sec{font-size:12px;font-weight:700;margin:6px 0 2px;padding-left:5px;}
+#lhbPanel .sec.buy{color:#ff5252;border-left:3px solid #ff5252;}
+#lhbPanel .sec.sell{color:#00e676;border-left:3px solid #00e676;}
+#lhbPanel table.ltb{width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px;}
+/* 固定布局列宽必须由 colgroup 控制（设在 td 上无效）：序号窄、名称宽、金额够放数字 */
+#lhbPanel table.ltb col.cRank{width:38px;}
+#lhbPanel table.ltb col.cName{width:auto;}
+/* 金额三列固定像素宽度，保证「+12.34亿」「123456万」等完整数值不被截断；
+   名称列 width:auto + 自动换行完整显示 */
+#lhbPanel table.ltb col.cBuy,
+#lhbPanel table.ltb col.cSell,
+#lhbPanel table.ltb col.cNet{width:74px;}
+#lhbPanel table.ltb th{background:#0a0a0a;color:#ffb74d;font-weight:normal;
+  padding:3px 4px;border:1px solid #1f1f1f;text-align:center;}
+#lhbPanel table.ltb td{padding:2px 4px;border:1px solid #141414;text-align:center;
+  color:#e0e0e0;vertical-align:middle;white-space:nowrap;}
+/* 营业部名称完整显示：列内自动换行，不再省略号截断（右栏保持原50%宽度） */
+#lhbPanel table.ltb td.name{text-align:left;padding-left:6px;white-space:normal;
+  word-break:break-all;overflow:visible;text-overflow:clip;vertical-align:middle;line-height:1.4;}
+#lhbPanel table.ltb td.rank{color:#757575;}
+#lhbPanel table.ltb td.buy,
+#lhbPanel table.ltb td.sell,
+#lhbPanel table.ltb td.net{overflow:visible;text-overflow:clip;}
+#lhbPanel table.ltb td.buy{color:#ff5252;}
+#lhbPanel table.ltb td.sell{color:#00e676;}
+#lhbPanel table.ltb td.net{font-weight:600;}
+#lhbPanel table.ltb tr.sum td{color:#ffb74d;font-weight:700;border-top:1px solid #5a4a10;}
+#lhbPanel .name-tags{display:inline;margin-left:4px;white-space:nowrap;vertical-align:middle;}
+#lhbPanel .yzy-tag{display:inline-block;font-size:10px;line-height:14px;padding:0 4px;margin:0 1px;
+  border:1px solid currentColor;border-radius:0;background:#0a0a0a;letter-spacing:0;
+  white-space:nowrap;vertical-align:middle;}
+#lhbPanel .yzy-c0{color:#ff8a80;} #lhbPanel .yzy-c1{color:#82b1ff;}
+#lhbPanel .yzy-c2{color:#ffe57f;} #lhbPanel .yzy-c3{color:#ea80fc;}
+#lhbPanel .yzy-c4{color:#69f0ae;} #lhbPanel .yzy-c5{color:#ffb74d;}
+#lhbPanel .yzy-c6{color:#80d8ff;} #lhbPanel .yzy-c7{color:#ff80ab;}
+#lhbPanel .yzy-c8{color:#b2ff59;} #lhbPanel .yzy-c9{color:#84ffff;}
+#lhbPanel .tag-assoc{color:#ff8a80;}
+#lhbPanel .empty{color:#777;}
+/* 席位悬停浮层已取消：营业部名称在表格内自动换行完整显示，不再弹出悬浮窗口 */
+/* 分布 + 净买入统计（按 同花顺大单监控_分布与净买入代码归档_20261120 落实）
+   全部样式限定在 #distNetPanel 内，避免与本页已有 .active/.label/.red/.green 等类冲突 */
+/* 两块面板左右并排，各占一半；统一"标题行 + 4 数据行"网格，保证四档逐行水平对齐、底部齐平 */
+#distNetPanel{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px;}
+#distNetPanel .panel{min-width:0;border:0;padding:0;margin:0;display:flex;flex-direction:column;}
+#distNetPanel .panel:first-child{border-right:1px solid var(--line);padding-right:10px;}
+/* 标题行两栏等高 */
+#distNetPanel .panel-title{height:28px;display:flex;gap:6px;align-items:center;
+  margin:0;padding:0 2px;white-space:nowrap;}
+#distNetPanel .panel-title>button{background:#1a1a1a;color:#bbb;border:1px solid #333;border-radius:3px;
+  padding:3px 9px;font-size:12px;cursor:pointer;}
+#distNetPanel .panel-title>button.active{background:#fa294b;color:#fff;border-color:#fa294b;}
+#distNetPanel .panel-title>div{color:var(--txt);font-size:13px;}
+#distNetPanel .legend{display:none;}
+/* 数据区统一为 4 行等高网格（每行高度固定），左右四档一一对应 */
+#distNetPanel .stats{flex:1;display:grid;grid-template-rows:repeat(4,47px);align-items:center;padding:0 2px;}
+#distNetPanel .red{color:#ff264b;}
+#distNetPanel .green{color:#00c553;}
+/* 左侧每档：档名行(18px) + 买卖条(20px)，恰好占满一行 */
+#distNetPanel .dist{height:47px;display:flex;flex-direction:column;justify-content:center;margin:0;}
+#distNetPanel .dist .label{color:#c9e8fa;font-size:12px;height:18px;line-height:18px;margin:0 0 2px;}
+#distNetPanel .live-pair{height:20px;display:flex;gap:0;margin:0 4px;}
+#distNetPanel .live-pair span{flex-basis:0;min-width:40px;display:flex;align-items:center;color:#fff;
+  font-size:12px;font-weight:bold;padding:0 10px;background:#252525;}
+/* 间隔用 margin 实现（不依赖 flex gap，兼容旧内核）：红买条与绿卖条之间固定留 3px 深色间隔，最紧凑且仍可区分 */
+#distNetPanel .live-pair .buy{border-radius:0;clip-path:none;margin-right:3px;}
+#distNetPanel .live-pair .sell{justify-content:flex-end;border-radius:0;clip-path:none;}
+/* 右侧每档：与左侧同结构——档名+金额行(18px) + 净额条(20px 槽位，内嵌 6px 细条居中)，四档底部与左侧齐平 */
+#distNetPanel .netrow{height:47px;display:flex;flex-direction:column;justify-content:center;margin:0;}
+#distNetPanel .netrow .label{display:grid;grid-template-columns:88px minmax(0,1fr);gap:7px;
+  height:18px;line-height:18px;margin:0 0 2px;align-items:center;}
+#distNetPanel .netvalue{font-size:12px;text-align:right;white-space:nowrap;}
+#distNetPanel .nettrack{height:20px;display:flex;align-items:center;background:transparent;margin-right:14px;}
+/* 净额条与左栏买卖条统一为 20px 粗正长方形，四角均为直角 —— 两栏条形粗细、形状一致 */
+#distNetPanel .netfill{height:20px;border-radius:0;}
+/* 两行汇总：主力买/卖/净量 + 主力主买/被买/主卖，跨整行、三列均分 */
+#fundRows{margin-top:10px;border-top:1px solid var(--line);padding-top:8px;}
+#fundRows .fundline{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;
+  align-items:center;margin-bottom:6px;font-size:12px;color:#c9e8fa;}
+#fundRows .fundline:last-child{margin-bottom:0;}
+#fundRows .fundline span{white-space:nowrap;}
+#fundRows .fundline b{font-weight:600;margin-left:4px;}
+/* 窄窗口时压缩档名列，保证并排两栏内金额不换行 */
+@media(max-width:1100px){#distNetPanel .netrow .label{grid-template-columns:72px minmax(0,1fr);gap:4px;}
+  #distNetPanel .panel-title>button{padding:3px 6px;}}
+#status{display:none;color:var(--dim);font-size:12px;margin-left:6px;}
+#srcInfo{color:#8f8f8f;font-size:12px;margin:-4px 0 10px 0;padding-left:2px;}
+#srcInfo .k{color:var(--gold);}
+/* 「数源」按钮：整体隐藏，不可见 */
+#btnSrc{display:none!important;}
+
+/* ---------- 左右双栏 ---------- */
+.wrap{display:flex;align-items:flex-start;}
+.left{width:50%;padding-right:12px;}
+.right{width:50%;padding-left:12px;}
+
+h1{font-size:19px;font-weight:600;color:#e8e8e8;text-align:center;
+  margin:2px 0 12px 0;letter-spacing:.5px;}
+.right h1{font-size:18px;}
+/* 手数阈值选择框：紧贴「大单统计」标题后，同行显示 */
+.stat-sel{margin-left:8px;vertical-align:middle;background:#151515;color:#c8c8c8;
+  border:1px solid #333;border-radius:4px;padding:2px 6px;font-size:12px;
+  font-weight:400;outline:none;cursor:pointer;letter-spacing:0;}
+.stat-sel:hover{border-color:#6b5b00;}
+
+/* 筛选按钮行 */
+.filters{display:flex;align-items:center;margin-bottom:10px;}
+.filters button{background:transparent;color:#9a9a9a;border:1px solid #333;
+  border-radius:3px;padding:4px 18px;margin-right:8px;cursor:pointer;font-size:13px;}
+.filters button:hover{color:var(--gold);}
+.filters button.on{background:var(--active);color:#fff;border-color:#a11;}
+.filters select{margin-left:auto;background:#151515;color:#c8c8c8;border:1px solid #333;
+  border-radius:4px;padding:4px 8px;font-size:12px;outline:none;}
+
+/* 汇总行：三段统计强制同行（左栏仅50%宽，原 wrap+26px 间距会把「主力净额」挤到第二行） */
+.summary{display:flex;flex-wrap:nowrap;gap:8px;margin-bottom:10px;white-space:nowrap;}
+.summary span{color:#cfcfcf;white-space:nowrap;font-size:11px;}
+.summary b{font-weight:600;}
+.r{color:var(--red)!important;}
+.g{color:var(--green)!important;}
+.y{color:var(--gold)!important;}
+.p{color:var(--purple)!important;}
+/* 大单性质四色：主买=大红 / 被买=小红 / 主卖=大绿 / 被卖=小绿（同色系深浅区分主被动） */
+.n-zm{color:#ff2626!important;}   /* 主力主买 大红：浓亮红，最醒目 */
+.n-bm{color:#ff8f8f!important;}   /* 主力被买 小红：浅粉红 */
+.n-zs{color:#12d94a!important;}   /* 主力主卖 大绿：浓亮绿 */
+.n-bs{color:#8ce8a8!important;}   /* 主力被卖 小绿：浅绿 */
+.t{color:#c8c8c8;}
+
+/* ---------- 表格通用 ---------- */
+table{width:100%;border-collapse:collapse;table-layout:fixed;margin-bottom:12px;}
+th,td{border:1px solid var(--line);padding:4px 6px;text-align:center;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+thead th{background:var(--head);color:#e0e0e0;font-weight:600;}
+tbody tr:hover{background:#171717;}
+
+/* 分档表：成交额表 + 成交量表 并排（收紧尺寸，确保数值完整显示） */
+.tierwrap{display:flex;gap:6px;align-items:flex-start;margin-bottom:10px;}
+.tierwrap .tier{width:auto;flex:1 1 auto;margin-bottom:0;
+  font-size:11px;table-layout:auto;}
+.tierwrap .tier th,.tierwrap .tier td{
+  padding:2px 3px;line-height:1.35;white-space:nowrap;
+  overflow:visible;text-overflow:clip;}
+.tier td:nth-child(1){color:#cfcfcf;}
+.tier td:nth-child(2){color:var(--red);font-weight:600;}
+.tier td:nth-child(3){color:var(--green);font-weight:600;}
+.tier td:nth-child(4){color:var(--gold);font-weight:600;}
+.tier th:nth-child(4){color:var(--gold);}
+
+/* 明细表 */
+.detail th:nth-child(1){width:20%;}
+.detail th:nth-child(2){width:22%;}
+.detail th:nth-child(3){width:19%;}
+.detail th:nth-child(4){width:20%;}
+.detail th:nth-child(5){width:19%;}
+.detail th.sortable{cursor:pointer;user-select:none;}
+.detail th.sortable:hover{color:var(--gold);}
+.arrow{color:var(--red);font-size:11px;}
+.detail td:nth-child(3){color:var(--purple);font-weight:600;}
+.detail td:nth-child(4){color:var(--red);font-weight:600;}
+.detail td:nth-child(5){color:#c8c8c8;}
+
+/* 右表 */
+.stat th{color:var(--gold);}
+.stat th.sortable{cursor:pointer;user-select:none;}
+.stat th.sortable:hover{color:#fff;}
+.stat th:nth-child(1){color:var(--red);}
+.stat td:nth-child(1){color:var(--red);font-weight:600;}
+.stat td:nth-child(2){color:var(--red);font-weight:600;}
+.stat td:nth-child(3){color:var(--gold);font-weight:600;}
+.stat td:nth-child(4){color:var(--green);font-weight:600;}
+.stat td:nth-child(5){color:var(--green);font-weight:600;}
+.stat tr:nth-child(n+2) td:nth-child(1){color:var(--purple);}
+
+.empty{color:#666;text-align:center;padding:18px 6px;}
+
+/* ---------- 双向联动 ---------- */
+#bar button.linkbtn.on{background:var(--active);color:#fff;border-color:#a11;}
+#linkState{display:none!important;font-size:12px;padding:2px 8px;border-radius:3px;margin-left:6px;
+  border:1px solid #333;color:#888;white-space:nowrap;}
+#linkState.on{color:var(--green);border-color:#1d6b4f;}
+#linkState.off{color:#888;}
+h1 .lk{color:var(--gold);cursor:pointer;border-bottom:1px dotted var(--gold);}
+h1 .lk:hover{color:#fff;border-bottom-color:#fff;}
+#toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);
+  background:#1a1a1a;border:1px solid #444;color:#ddd;padding:7px 16px;
+  border-radius:3px;font-size:12px;z-index:30;opacity:0;transition:opacity .2s;
+  pointer-events:none;max-width:80vw;text-align:center;}
+#toast.show{opacity:1;}
+#toast.err{color:#ff8080;border-color:#a11;}
+
+/* 导入面板 */
+#impPanel{display:none;position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);
+  width:620px;max-width:94vw;background:#161616;border:1px solid #444;
+  box-shadow:0 0 0 2000px rgba(0,0,0,.65);padding:16px;z-index:10;}
+#impPanel h3{margin:0 0 8px 0;color:var(--gold);font-size:15px;}
+#impPanel p{color:#999;font-size:12px;margin:4px 0 8px 0;}
+#impPanel textarea{width:100%;height:260px;background:#0c0c0c;color:#ddd;
+  border:1px solid #333;padding:8px;font:12px/1.5 Consolas,monospace;resize:vertical;outline:none;}
+#impPanel .btns{margin-top:10px;text-align:right;}
+#impPanel .btns button{background:#1a1a1a;color:#bbb;border:1px solid #444;
+  padding:5px 16px;margin-left:8px;cursor:pointer;}
+#impPanel .btns button.go{background:var(--active);color:#fff;}
+</style>
+</head>
+<body>
+
+<div id="bar">
+  <input type="text" id="codeInput" value="002425" maxlength="6" placeholder="股票代码">
+  <button class="primary" id="btnQuery">查询当日大单</button>
+  <button id="btnImport">导入真实数据</button>
+  <button id="btnClear">清空</button>
+  <button class="linkbtn" id="btnLink">↗ 推送到通达信</button>
+  <button class="on" id="btnStatToggle" aria-pressed="true">大单统计</button>
+  <button id="btnChart" aria-pressed="false">大单图表</button>
+  <button id="btnLhb" aria-pressed="false">龙虎榜表</button>
+  <button id="btnSrc">数源</button>
+  <span id="linkState" class="off">通道：检测中…</span>
+  <span id="status">输入代码后点「推送到通达信」让通达信切到该股；在通达信内打开本页会自动跟随当前股票</span>
+</div>
+
+<div class="wrap">
+  <!-- ============ 左栏 ============ -->
+  <div class="left">
+    <h1 id="title"><span class="lk" id="titleLink" title="点击联动通达信切换到该股">股票</span> 大单监控</h1>
+
+    <div class="filters">
+      <button class="on" data-f="all" title="全部：主力主买 / 主力被买 / 主力主卖 / 主力被卖">全部</button>
+      <button data-f="buy" title="买单：主力主买 + 主力被买">买单</button>
+      <button data-f="sell" title="卖单：主力主卖 + 主力被卖">卖单</button>
+      <select id="amtSel">
+        <option value="all">全部金额</option>
+        <optgroup label="成交量档位">
+          <option value="v_gt6000">&gt;6000手</option>
+          <option value="v_3000_6000">3000-6000手</option>
+          <option value="v_1000_3000">1000-3000手</option>
+          <option value="v_500_1000">500-1000手</option>
+        </optgroup>
+        <optgroup label="成交额档位">
+          <option value="a_gt1000">&gt;1000万</option>
+          <option value="a_500_1000">500-1000万</option>
+          <option value="a_300_500">300-500万</option>
+          <option value="a_100_300">100-300万</option>
+        </optgroup>
+      </select>
+    </div>
+
+    <div class="summary">
+      <span>主力买：<b class="r" id="sumBuy">0.00万</b></span>
+      <span>主力卖：<b class="g" id="sumSell">0.00万</b></span>
+      <span>主力净额：<b class="r" id="sumNet">0.00万</b></span>
+    </div>
+
+    <div id="srcInfo" style="display:none"><span class="k">数据来源：</span><span id="srcText"></span></div>
+
+    <div class="tierwrap">
+      <table class="tier" id="tierAmtTable">
+        <thead><tr><th>成交额</th><th>买单</th><th>卖单</th><th>净额</th></tr></thead>
+        <tbody><tr><td colspan="4" class="empty">暂无数据</td></tr></tbody>
+      </table>
+      <table class="tier" id="tierVolTable">
+        <thead><tr><th>成交量</th><th>买单</th><th>卖单</th><th>净额</th></tr></thead>
+        <tbody><tr><td colspan="4" class="empty">暂无数据</td></tr></tbody>
+      </table>
+    </div>
+
+    <table class="detail" id="detailTable">
+      <thead><tr>
+        <th class="sortable" data-sort="time">成交时间 <span class="arrow">▼</span></th>
+        <th>大单性质</th>
+        <th class="sortable" data-sort="vol">成交量</th>
+        <th class="sortable" data-sort="amount">金额</th>
+        <th class="sortable" data-sort="price">价格</th>
+      </tr></thead>
+      <tbody><tr><td colspan="5" class="empty">暂无数据</td></tr></tbody>
+    </table>
+  </div>
+
+  <!-- ============ 右栏 ============ -->
+  <div class="right">
+    <div class="stat-body">
+      <h1>大单统计<select id="statMinSel" class="stat-sel">
+          <option value="0">全部</option>
+          <option value="3000">3000手以上</option>
+          <option value="5000">5000手以上</option>
+          <option value="9000">9000手以上</option>
+        </select></h1>
+      <table class="stat" id="statTable">
+        <thead><tr>
+          <th>成交量</th><th>买单</th><th>金额(买单)</th><th>卖单</th><th>金额(卖单)</th>
+        </tr></thead>
+        <tbody><tr><td colspan="5" class="empty">暂无数据</td></tr></tbody>
+      </table>
+    </div>
+    <div id="chartPanel">
+      <div class="chart-title">大单成交金额（万元）· 红=买入 绿=卖出 / 蓝线=大单成交均价（元）</div>
+      <svg id="chart" viewBox="0 0 674 274" preserveAspectRatio="none" role="img" aria-label="大单成交金额柱状图"></svg>
+      <!-- 成交量/成交额分布 + 净买入统计：按归档代码落实，位于图表窗口下方，随「大单图表」按钮一起显隐 -->
+      <div id="distNetPanel">
+        <section class="panel">
+          <div class="panel-title"><button class="active" id="distVolume">成交量分布</button><button id="distAmount">成交额分布</button></div>
+          <div class="legend"><span class="red">● 买方</span><span class="green">● 卖方</span></div>
+          <div class="stats" id="distribution"></div>
+        </section>
+        <section class="panel">
+          <div class="panel-title" id="netTitle">净买入统计</div>
+          <div class="stats" id="net"></div>
+        </section>
+      </div>
+      <!-- 两行汇总：全部按本页已加载的真实记录实时计算，不硬编码、不使用模拟数值 -->
+      <div id="fundRows">
+        <div class="fundline">
+          <span>主力买：<b class="r" id="fdMainBuy">—</b></span>
+          <span>主力卖：<b class="g" id="fdMainSell">—</b></span>
+          <span>主力净量：<b id="fdMainNet">—</b></span>
+        </div>
+        <div class="fundline">
+          <span>主力主买：<b class="n-zm" id="fdZm">—</b></span>
+          <span>主力被买：<b class="n-bm" id="fdBm">—</b></span>
+          <span>主力主卖：<b class="n-zs" id="fdZs">—</b></span>
+        </div>
+      </div>
+    </div>
+    <!-- ============ 龙虎榜面板（原版迁移）：开盘啦真实接口 + 游资席位速识 ============ -->
+    <div id="lhbPanel">
+      <div id="lhbBody"><div class="empty">点击「龙虎榜表」加载当前股票的龙虎榜数据</div></div>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<!-- 导入真实数据 -->
+<div id="impPanel">
+  <h3>导入真实逐笔数据</h3>
+  <p>支持两种格式（每行一笔，粘贴或上传后的文本）：</p>
+  <p>① 东方财富逐笔原始行：<code>时间,价格,手数,笔数,方向</code>（方向 1=卖 2=买）</p>
+  <p>② Level-2 明细：<code>时间,大单性质,成交量(手),金额(元),价格</code>（性质原样显示）</p>
+  <textarea id="impText" placeholder="10:03:49,4.36,10000,6,2&#10;10:03:18,4.36,10000,3,1"></textarea>
+  <div class="btns">
+    <button onclick="closeImport()">取消</button>
+    <button class="go" onclick="doImport()">导入并统计</button>
+  </div>
+</div>
+
+<script>
+/* ==================== 状态 ==================== */
+var ALL = [];        // 全部分档大单记录
+var VIEW = [];       // 当前筛选结果
+var FILTER = 'all';  // all / buy / sell
+var AMT = 'all';     // 金额档位
+var SORT = { field:'time', dir:'desc' };
+/* 大单统计表独立排序：field 为 vol/bc/ba/sc/sa，dir 为 high/low/orig（默认原始） */
+var STAT_SORT = { field:'', dir:'orig' };
+var STAT_MIN = 0;    // 大单统计手数阈值：0=全部，否则仅统计 vol>=该值（不影响左栏明细）
+var DIST_MODE = 'volume';  // 分布口径：volume=成交量分布(手数分档) / amount=成交额分布(万元分档)
+/* 同花顺接口 title 权威汇总（元）：主力买=mainbuy、主力卖=mainsell；无接口汇总时(导入/非ths)回退按 ALL 自算 */
+var TITLE_MAIN_BUY = null, TITLE_MAIN_SELL = null;
+/* 大单性质四色：主买=大红 / 被买=小红 / 主卖=大绿 / 被卖=小绿（同色系深浅区分主被动） */
+var NATURE_COLOR = {'主力主买':'n-zm','主力被买':'n-bm','主力主卖':'n-zs','主力被卖':'n-bs'};
+var STOCK = '';      // 当前股票代码
+var STOCK_NAME = ''; // 当前股票名称
+var LINK_ON = false; // 跟随通达信开关（通达信→本页）
+var _seenUrlCode = null; // 上次观察到的地址栏联动码
+var TDX_BACKEND = 0; // 后台探测：0未探测 1可用 -1不可用
+var TDX_BASE = '';   // 命中的后台 base，例 http://127.0.0.1:8800
+var lastLinkCode = '', lastLinkAt = 0; // 防双击同一只，不吞快速切换
+var SRC_SHOW = false; // 数据来源项显示开关（初始隐藏/按钮不变色）
+/* 请求竞态防护：递增序号 + 可取消控制器，确保快速换股时只有最新一次请求的结果生效 */
+var QUERY_SEQ = 0, QUERY_CTL = null;  // 同花顺大单请求
+var QUERY_BUSY = false, AUTO_REFRESH_ENABLED = false;
+var RADAR_REFRESH_MS = 1000, RADAR_REFRESH_TIMER = null;
+var LHB_SEQ = 0;                      // 龙虎榜请求
+
+/* 分档定义：成交量按「手」、成交额按「元」；key 加 v_/a_ 前缀避免两类档位冲突 */
+var VOL_TIERS = [
+  { key:'v_gt6000',   label:'>6000手',    test:function(v){return v>6000;} },
+  { key:'v_3000_6000',label:'3000-6000手',test:function(v){return v>=3000&&v<=6000;} },
+  { key:'v_1000_3000',label:'1000-3000手',test:function(v){return v>=1000&&v<3000;} },
+  { key:'v_500_1000', label:'500-1000手', test:function(v){return v>=500&&v<1000;} }
+];
+/* 成交额档位：金额单位为元（1万=1e4，1亿=1e8），与 ddTable 口径一致：>1000 / 500-1000 / 300-500 / 100-300 万 */
+var AMT_TIERS = [
+  { key:'a_gt1000',   label:'>1000万',   test:function(a){return a>1000*1e4;} },
+  { key:'a_500_1000', label:'500-1000万',test:function(a){return a>=500*1e4&&a<=1000*1e4;} },
+  { key:'a_300_500',  label:'300-500万', test:function(a){return a>=300*1e4&&a<500*1e4;} },
+  { key:'a_100_300',  label:'100-300万', test:function(a){return a>=100*1e4&&a<300*1e4;} }
+];
+/* 统一按 key 找到档位定义（含 test） */
+function findTier(key){
+  var i;
+  for(i=0;i<VOL_TIERS.length;i++) if(VOL_TIERS[i].key===key) return {tier:VOL_TIERS[i], metric:'vol'};
+  for(i=0;i<AMT_TIERS.length;i++) if(AMT_TIERS[i].key===key) return {tier:AMT_TIERS[i], metric:'amount'};
+  return null;
+}
+
+/* ==================== 工具 ==================== */
+function setStatus(s){ document.getElementById('status').textContent = s; }
+
+/* 数据来源项：内容 + 显示开关 */
+function setSource(s){
+  var t = document.getElementById('srcText');
+  if(t) t.textContent = s || '';
+  var row = document.getElementById('srcInfo');
+  if(row) row.style.display = (SRC_SHOW && (s||document.getElementById('srcText').textContent)) ? '' : 'none';
+}
+function toggleSource(){
+  SRC_SHOW = !SRC_SHOW;
+  /* 按钮纯以颜色表示状态：on=显示(变色)，off=隐藏(不变色)，文字固定「数源」 */
+  var b = document.getElementById('btnSrc');
+  b.classList.toggle('on', SRC_SHOW);
+  var row = document.getElementById('srcInfo');
+  if(row) row.style.display = (SRC_SHOW && document.getElementById('srcText').textContent) ? '' : 'none';
+}
+
+function fmtBig(v){
+  var a = Math.abs(v);
+  if(a >= 1e8) return (v/1e8).toFixed(2) + '亿';
+  if(a >= 1e4) return (v/1e4).toFixed(2) + '万';
+  return v.toFixed(0);
+}
+function fmtWan(v){ return (v/1e4).toFixed(2) + '万'; }
+/* 解析接口金额字符串（如 "834.94万" / "17.73亿" / 数字）→ 元；无法解析返回 null */
+function parseMoneyYuan(v){
+  if(v===null||v===undefined||v==='') return null;
+  if(typeof v==='number') return isFinite(v)?v:null;
+  var s=String(v).replace(/,/g,'').trim();
+  var m=/^(-?\d+(?:\.\d+)?)\s*([亿万]?)$/.exec(s);
+  if(!m) return null;
+  var n=parseFloat(m[1]);
+  if(m[2]==='万') return n*1e4;
+  if(m[2]==='亿') return n*1e8;
+  return n;
+}
+
+/* ==================== 数据获取（数据源：同花顺 10jqka Level-2 大单监控） ====================
+   接口：http://vaserviece.10jqka.com.cn/Level2/index.php?op=mainMonitorDetail&stockcode=<6位代码>
+   - 同花顺服务端已判定「主力主买/被买/主卖/被卖」四种性质，接口直接给出，无需本地推算。
+   - CORS：响应头 Access-Control-Allow-Origin:* → 用 fetch 直连（该接口不支持 JSONP 回调）。
+   - 字段：list[]={ctime 时间, nature 性质, volume "NNN手", avgprice 价, money 金额(元)}；
+            title={stockcode, stockname, mainbuy, mainsell, istrade}。 */
+function radarResumeDelay(now){
+  var china = new Date(now + 8 * 3600000);
+  var day = china.getUTCDay();
+  var resume = new Date(china);
+  resume.setUTCHours(9, 30, 0, 0);
+  var close = new Date(china);
+  close.setUTCHours(15, 5, 0, 0);
+  if(day >= 1 && day <= 5 && china >= resume && china < close) return 0;
+  if(china >= close) resume.setUTCDate(resume.getUTCDate() + 1);
+  while(resume.getUTCDay() === 0 || resume.getUTCDay() === 6){
+    resume.setUTCDate(resume.getUTCDate() + 1);
+  }
+  return resume - china;
+}
+
+function scheduleRadarRefresh(){
+  clearTimeout(RADAR_REFRESH_TIMER);
+  RADAR_REFRESH_TIMER = setTimeout(function(){
+    if(!AUTO_REFRESH_ENABLED) return;
+    if(!radarResumeDelay(Date.now())) query(true);
+    scheduleRadarRefresh();
+  }, radarResumeDelay(Date.now()) || RADAR_REFRESH_MS);
+}
+
+function pauseRadarRefresh(){
+  AUTO_REFRESH_ENABLED = false;
+  clearTimeout(RADAR_REFRESH_TIMER);
+  ++QUERY_SEQ;
+  if(QUERY_CTL){ try{ QUERY_CTL.abort(); }catch(e){} }
+  QUERY_CTL = null;
+  QUERY_BUSY = false;
+}
+
+function query(automatic){
+  automatic = automatic === true;
+  if(automatic && QUERY_BUSY) return;
+  /* 自动刷新只查询已经确认的股票，不抢用用户正在编辑的代码。 */
+  var code = automatic ? STOCK : document.getElementById('codeInput').value.trim();
+  if(!/^\d{6}$/.test(code)){ setStatus('请输入 6 位股票代码'); return; }
+  STOCK = code;
+  if(!AUTO_REFRESH_ENABLED){
+    AUTO_REFRESH_ENABLED = true;
+    scheduleRadarRefresh();
+  }
+  /* 龙虎榜联动：版面内手动换股（输入代码回车 / 点查询按钮）时，
+     无条件同步拉取该股真实龙虎榜数据，确保无论当前显示哪个视图，龙虎榜都跟随新代码更新。
+     （与通达信联动换股走同一入口 query，仅此处拉一次，不重复） */
+  if(!automatic) loadLhb(code, '');
+  if(!automatic) setStatus('正在拉取同花顺真实大单数据…');
+  /* 竞态防护：取消上一次未完成请求，并用序号丢弃迟到的旧响应，避免快速换股时旧股数据覆盖新股 */
+  if(QUERY_CTL){ try{ QUERY_CTL.abort(); }catch(e){} }
+  var seq = ++QUERY_SEQ;
+  QUERY_BUSY = true;
+  var ctl = (typeof AbortController!=='undefined') ? new AbortController() : null;
+  QUERY_CTL = ctl;
+  var url = 'http://vaserviece.10jqka.com.cn/Level2/index.php'
+          + '?op=mainMonitorDetail&stockcode=' + code + '&_=' + Date.now();
+  var timer = setTimeout(function(){ if(ctl) ctl.abort(); }, 12000);
+  var opt = { cache:'no-store' };
+  if(ctl) opt.signal = ctl.signal;
+  fetch(url, opt).then(function(resp){
+    if(!resp.ok) throw new Error('HTTP '+resp.status);
+    return resp.json();
+  }).then(function(payload){
+    clearTimeout(timer);
+    if(seq !== QUERY_SEQ) return;   // 已有更新的查询，丢弃本次迟到响应
+    parseTHS(payload, code);
+  }).catch(function(e){
+    clearTimeout(timer);
+    if(seq !== QUERY_SEQ) return;   // 被新查询取代，旧请求的错误不提示
+    var msg = (e && e.name==='AbortError') ? '请求超时' : (e && e.message ? e.message : '未知错误');
+    setStatus('同花顺接口请求失败：'+msg+'（请检查网络/通达信环境）');
+  }).finally(function(){
+    if(seq === QUERY_SEQ){ QUERY_BUSY = false; QUERY_CTL = null; }
+  });
+}
+
+/* 解析同花顺大单监控返回 → 填充 ALL 并渲染
+   nature 为接口原生四分类，derived=false → 不会被 classifyNature 重新分级 */
+function parseTHS(payload, code){
+  if(!payload || String(payload.errorcode)!=='0' || !Array.isArray(payload.list)){
+    setStatus('同花顺接口未返回有效成交列表'); return;
+  }
+  if(payload.title && payload.title.stockcode && String(payload.title.stockcode)!==code){
+    setStatus('接口股票代码与当前个股不一致'); return;
+  }
+  var SIDES = {'主力主买':2,'主力被买':2,'主力主卖':1,'主力被卖':1};
+  var rows = [];
+  for(var i=0;i<payload.list.length;i++){
+    var r = payload.list[i] || {};
+    var time = String(r.ctime||'').trim();
+    var nature = String(r.nature||'').trim();
+    var price = parseFloat(r.avgprice);
+    /* volume 形如 "493手"，需提取数字；同花顺对超大单可能不带"手"，取所有数字即可 */
+    var vol = parseInt(String(r.volume||'').replace(/[^\d]/g,''),10);
+    var amount = Number(r.money);       /* 元，同金钱≈vol*100*price，下游 fmtWan/fmtBig 直接复用 */
+    var dir = SIDES[nature] || (/买/.test(nature)?2:(/卖/.test(nature)?1:0));
+    /* 严格校验，脏数据不覆盖：时间 HH:MM:SS、四类性质、数值有限且非负 */
+    if(!/^\d{2}:\d{2}:\d{2}$/.test(time) || !nature || !dir
+       || !isFinite(price) || price<=0 || !(vol>0) || !isFinite(amount) || amount<0) continue;
+    rows.push({
+      time:time, price:price, vol:vol, cnt:1, dir:dir,
+      nature:nature, amount:amount, code:code, src:'ths', derived:false
+    });
+  }
+  if(!rows.length){ setStatus('同花顺接口返回空列表或有效记录为 0'); return; }
+  ALL = rows;
+  /* 记录接口 title 权威主力买/卖额（元），供两行汇总使用；缺失则留 null 由 ALL 自算 */
+  var tt = payload.title || {};
+  TITLE_MAIN_BUY  = parseMoneyYuan(tt.mainbuy);
+  TITLE_MAIN_SELL = parseMoneyYuan(tt.mainsell);
+  var nm = (payload.title && (payload.title.stockname || payload.title.name)) || '';
+  setTitle(nm || '股票', code);
+  apply();
+  setSource('同花顺 Level-2 大单监控（当日真实数据） · 大单 ' + ALL.length
+            + ' 笔 · 查询时间 ' + new Date().toLocaleTimeString());
+  setStatus('已加载同花顺真实大单数据 ' + ALL.length + ' 笔');
+}
+
+/* 标题（保留可点击的股票名 span） */
+function setTitle(nm, code){
+  STOCK_NAME = nm || '';
+  var lk = document.getElementById('titleLink');
+  if(lk) lk.textContent = (nm || '股票') + (code ? ' (' + code + ')' : '');
+}
+
+/* 按方向笔数中位数划分主/被（基于真实笔数的相对口径）
+ * 固定阈值 cnt<=2 在真实大单中几乎不成立（大单多为多笔聚合），导致「主力主买/主卖」消失。
+ * 改为以当前批次买/卖各自笔数中位数为界：笔数≤中位数=主(集中大单)，>中位数=被(分散成交)。
+ * 全部依据接口真实笔数，不添加/伪造任何数据。derived=false 的行(Level-2 原文性质)不覆盖。 */
+function classifyNature(rows){
+  function medianOf(list){
+    if(!list.length) return 0;
+    var s = list.slice().sort(function(a,b){return a-b;});
+    var m = s.length>>1;
+    return (s.length%2) ? s[m] : (s[m-1]+s[m])/2;
+  }
+  var buys=[], sells=[];
+  rows.forEach(function(r){
+    if(!r.derived) return;
+    var c = (isFinite(r.cnt) && r.cnt>0) ? r.cnt : 1;
+    (r.dir===2 ? buys : sells).push(c);
+  });
+  var mb = medianOf(buys), ms = medianOf(sells);
+  rows.forEach(function(r){
+    if(!r.derived) return;
+    var c = (isFinite(r.cnt) && r.cnt>0) ? r.cnt : 1;
+    var mid = (r.dir===2) ? mb : ms;
+    r.nature = (r.dir===2)
+      ? (c<=mid ? '主力主买' : '主力被买')
+      : (c<=mid ? '主力主卖' : '主力被卖');
+  });
+  return rows;
+}
+
+/* ==================== 导入真实数据 ==================== */
+function openImport(){ document.getElementById('impPanel').style.display='block'; }
+function closeImport(){ document.getElementById('impPanel').style.display='none'; }
+function doImport(){
+  var txt = document.getElementById('impText').value.trim();
+  if(!txt){ setStatus('请先粘贴数据'); return; }
+  var lines = txt.split(/\r?\n/);
+  var rows = [], code = STOCK || document.getElementById('codeInput').value.trim();
+  for(var i=0;i<lines.length;i++){
+    var line = lines[i].trim();
+    if(!line || /^时间|^time/i.test(line)) continue;
+    var p = line.split(/[,\t]/);
+    if(p.length < 4) continue;
+    var time = p[0].trim(), price, vol, amount, nature, dir, derived=false, cnt=1;
+    /* 格式②：时间,性质,手数,金额,价格 —— 性质原样保留，不重新分级 */
+    if(/^主力/.test(p[1])){
+      nature = p[1].trim();
+      vol = parseInt(String(p[2]).replace(/[^\d]/g,''),10);
+      amount = parseFloat(String(p[3]).replace(/[^\d.]/g,''));
+      price = (p.length>4) ? parseFloat(p[4]) : (amount/(vol*100));
+      dir = /买/.test(nature) ? 2 : 1;
+    }else{
+      /* 格式①：时间,价格,手数,笔数,方向 —— 用真实笔数按中位数分级 */
+      price = parseFloat(p[1]);
+      vol = parseInt(p[2],10);
+      cnt = parseInt(p[3],10) || 1;
+      dir = parseInt(p[4],10);
+      if(!dir) dir = /买/.test(p[1]) ? 2 : 1;
+      amount = vol*100*price;
+      derived = true;
+    }
+    if(!(price>0) || !(vol>0)) continue;
+    rows.push({
+      time:time, price:price, vol:vol, amount:amount, cnt:cnt,
+      nature:nature, dir:dir, code:code, src:'import', derived:derived
+    });
+  }
+  if(!rows.length){ setStatus('未解析出有效数据，请检查格式'); return; }
+  classifyNature(rows);
+  pauseRadarRefresh();  // 保留手动导入的数据，下一次主动查询再恢复自动刷新。
+  ALL = rows;
+  TITLE_MAIN_BUY = TITLE_MAIN_SELL = null;   /* 导入数据：汇总按 ALL 自算 */
+  apply();
+  closeImport();
+  setTitle('股票', code);
+  setSource('用户导入的真实数据 · 大单 ' + ALL.length + ' 笔');
+  setStatus('已导入真实数据');
+}
+
+/* ==================== 筛选 / 排序 ==================== */
+function apply(){
+  VIEW = ALL.filter(function(r){
+    /* 按四种性质落实筛选：全部=四种；买单=主买+被买；卖单=主卖+被卖 */
+    if(FILTER==='buy'  && !(/买/.test(r.nature) || r.dir===2)) return false;
+    if(FILTER==='sell' && !(/卖/.test(r.nature) || r.dir===1)) return false;
+    if(AMT!=='all'){
+      var found = findTier(AMT);
+      if(found && !found.tier.test(r[found.metric])) return false;
+    }
+    return true;
+  });
+  sortView();
+  renderAll();
+}
+
+function sortView(){
+  var f = SORT.field, d = SORT.dir==='desc' ? -1 : 1;
+  VIEW.sort(function(a,b){
+    var va=a[f], vb=b[f];
+    if(typeof va==='string') return va.localeCompare(vb)*d;
+    return (va-vb)*d;
+  });
+}
+
+/* ==================== 大单图表（按 同花顺大单监控_图表窗口代码与坐标归档_20261120 落实） ==================== */
+/* 口径：红柱=买入金额(万元)向上、绿柱=卖出金额(万元)向下；蓝线=大单成交均价(元)。
+   仅用本页已加载的真实记录，空桶不生成数据点、不注入假数据；蓝线跨空桶直线连到上一真实均价点。 */
+function renderChart(){
+  var svgEl=document.getElementById('chart');
+  if(!svgEl) return;
+  var all=ALL||[];
+  var fmt=function(n){return Number(n).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});};
+  var pad2=function(n){return n<10?'0'+n:''+n;};
+  /* 5分钟分桶：上午 09:15-11:30 → 桶0-26，下午 13:00-15:00 → 桶27-51；午休不生成桶 */
+  var bins=[];for(var bi=0;bi<52;bi++)bins.push({buy:0,sell:0,priceTotal:0,volume:0});
+  all.forEach(function(r){
+    if(!r||!/^\d{2}:\d{2}/.test(r.time||'')) return;
+    var minute=parseInt(r.time.slice(0,2),10)*60+parseInt(r.time.slice(3,5),10);
+    var index=-1;
+    if(minute>=555&&minute<=690) index=Math.min(26,Math.floor((minute-555)/5));
+    else if(minute>=780&&minute<=900) index=27+Math.floor((minute-780)/5);
+    if(index<0) return;
+    var side=(r.dir===2)?'buy':'sell';
+    var amtWan=(Number(r.amount)||0)/1e4;   /* 本页 amount 单位为元 → 万元 */
+    var vol=Number(r.vol)||0;
+    var price=Number(r.price)||0;
+    bins[index][side]+=amtWan;
+    if(vol>0&&price>0){bins[index].priceTotal+=price*vol;bins[index].volume+=vol;}
+  });
+  var rawMax=Math.max.apply(null,[1].concat(bins.map(function(b){return Math.max(b.buy,b.sell);})));
+  var power=Math.pow(10,Math.floor(Math.log(rawMax)/Math.LN10)),scaled=rawMax/power;
+  var steps=[1,2,2.5,5,10],picked=10;for(var si=0;si<steps.length;si++){if(steps[si]>=scaled){picked=steps[si];break;}}
+  var maximum=picked*power;
+  var left=42,right=616,top=12,bottom=246,zero=(top+bottom)/2,step=(right-left)/52;
+  var axis=function(v){return Math.abs(v)>=10000?Number((v/10000).toFixed(2))+'万':Number(v.toFixed(2)).toLocaleString('zh-CN');};
+  var svg='<title>大单记录：买入金额向上，卖出金额向下（万元）；蓝线为大单成交均价，并非完整分时行情。</title>';
+  for(var i=-3;i<=3;i++){var y=zero-i*(bottom-top)/6;svg+='<text x="35" y="'+(y+4)+'" fill="#fff" text-anchor="end" font-size="12">'+axis(maximum*i/3)+'</text>';}
+  svg+='<path d="M42 12V246 M42 '+zero+'H616 M616 12V246" fill="none" stroke="#333"/>';
+  var binTime=function(i){var m=i<27?555+i*5:780+(i-27)*5;return pad2(Math.floor(m/60))+':'+pad2(m%60);};
+  bins.forEach(function(b,i){var x=left+i*step+2;['buy','sell'].forEach(function(key){var h=b[key]/maximum*(bottom-top)/2;svg+='<rect x="'+x+'" y="'+(key==='buy'?zero-h:zero)+'" width="8" height="'+h+'" fill="'+(key==='buy'?'#fa294b':'#12a451')+'"><title>'+binTime(i)+' '+(key==='buy'?'买入':'卖出')+' '+fmt(b[key])+'万元</title></rect>';});});
+  var prices=bins.filter(function(b){return b.volume>0;}).map(function(b){return b.priceTotal/b.volume;});
+  if(prices.length){
+    var lo=Math.min.apply(null,prices),hi=Math.max.apply(null,prices),pad=Math.max((hi-lo)*.08,lo*.001,.01),min=lo-pad,max=hi+pad;
+    /* 蓝线连贯：空桶不生成数据点，但跨空桶直线连到上一真实均价点，不注入假数据 */
+    var path='',dots='',started=false;
+    bins.forEach(function(b,i){if(!b.volume)return;var x=left+i*step+6,y=bottom-(b.priceTotal/b.volume-min)/(max-min)*(bottom-top);path+=(started?'L':'M')+x.toFixed(2)+','+y.toFixed(2);started=true;dots+='<circle cx="'+x+'" cy="'+y+'" r="1.6" fill="#d9f3ff"><title>'+binTime(i)+' 大单均价 '+(b.priceTotal/b.volume).toFixed(2)+'</title></circle>';});
+    svg+='<path d="'+path+'" fill="none" stroke="#46b8ff" stroke-width="1.6"/>'+dots;
+    for(var j=0;j<=6;j++)svg+='<text x="624" y="'+(top+4+j*(bottom-top)/6)+'" fill="#fff" font-size="12">'+(max-(max-min)*j/6).toFixed(2)+'</text>';
+  }
+  var ticks=[[0,'09:15'],[9,'10:00'],[15,'10:30'],[21,'11:00'],[27,'13:00'],[33,'13:30'],[39,'14:00'],[45,'14:30'],[51,'15:00']];
+  ticks.forEach(function(t){svg+='<text x="'+(left+6+t[0]*step)+'" y="266" fill="#fff" font-size="12" text-anchor="middle">'+t[1]+'</text>';});
+  svgEl.innerHTML=svg;
+  svgEl.setAttribute('aria-label','大单成交金额（万元）与大单均价；仅含本页已加载的真实记录');
+}
+
+/* ==================== 成交量/成交额分布 + 净买入统计（按归档代码落实） ==================== */
+/* 口径：金额分组 DN_GROUPS 用万元、成交量分组 DN_DISTGROUPS 用手数；
+   买/卖笔数占比决定条宽、0笔置灰；净额=买入金额-卖出金额(万元)，≥0红、<0绿，条宽=|净额|/maxNet；
+   未取得真实记录时显示「—」，不注入任何模拟数值。 */
+var DN_GROUPS=[['300万以上',300,Infinity],['100–300万',100,300],['50–100万',50,100],['30–50万',30,50]];
+var DN_DISTGROUPS=[['大于6000手',6000,Infinity],['3000-6000手',3000,6000],['1000-3000手',1000,3000],['500-1000手',500,1000]];
+function renderDistNet(){
+  var dEl=document.getElementById('distribution'), nEl=document.getElementById('net');
+  if(!dEl||!nEl) return;
+  /* 本页记录 dir(2=买)/amount(元)/vol(手) → 归档口径 side/amount(万元)/volume(手) */
+  var all=(ALL||[]).map(function(r){
+    return {side:(r.dir===2)?'buy':'sell', amount:(Number(r.amount)||0)/1e4, volume:Number(r.vol)||0};
+  });
+  var hasData=all.length>0;   // 仅当已取得真实记录才显示数值，否则一律「—」
+  var fmt=function(v){return Number(v).toLocaleString('zh-CN',{minimumFractionDigits:2,maximumFractionDigits:2});};
+  var monitorTotals=function(rows){return rows.reduce(function(s,r){s[r.side]+=r.amount;return s;},{buy:0,sell:0});};
+  var grouped=DN_GROUPS.map(function(g){return all.filter(function(r){return r.amount>=g[1]&&r.amount<g[2];});});
+  var nets=grouped.map(function(a){var t=monitorTotals(a);return t.buy-t.sell;});
+  var maxNet=Math.max.apply(null,[1].concat(nets.map(Math.abs)));
+  var d='',n='';
+  var distGroups=(DIST_MODE==='volume')?DN_DISTGROUPS:DN_GROUPS;
+  distGroups.forEach(function(g){
+    var a=all.filter(function(r){return r[DIST_MODE]>=g[1]&&r[DIST_MODE]<g[2];}),
+        b=a.filter(function(r){return r.side==='buy';}).length,
+        s=a.filter(function(r){return r.side==='sell';}).length,
+        p=b+s?b/(b+s)*100:50;
+    d+='<div class="dist"><div class="label">'+g[0]+'</div><div class="live-pair">'
+      +'<span class="buy" style="flex:'+p+';background:'+(b?'#fa294b':'#232323')+'">'+(hasData?b+'笔':'—')+'</span>'
+      +'<span class="sell" style="flex:'+(100-p)+';background:'+(s?'#12a451':'#232323')+'">'+(hasData?s+'笔':'—')+'</span>'
+      +'</div></div>';
+  });
+  DN_GROUPS.forEach(function(g,i){
+    n+='<div class="netrow"><div class="label">'+g[0]
+      +'<span class="netvalue '+(nets[i]>=0?'red':'green')+'">'+(hasData?fmt(nets[i])+'万':'—')+'</span></div>'
+      +'<div class="nettrack"><div class="netfill" style="background:'+(nets[i]>=0?'#fa294b':'#12a451')
+      +';width:'+(Math.abs(nets[i])/maxNet*100)+'%"></div></div></div>';
+  });
+  dEl.innerHTML=d; nEl.innerHTML=n;
+}
+function setDist(value){
+  DIST_MODE=value;
+  var vb=document.getElementById('distVolume'), va=document.getElementById('distAmount');
+  if(vb) vb.classList.toggle('active',value==='volume');
+  if(va) va.classList.toggle('active',value==='amount');
+  renderDistNet();
+}
+
+/* ==================== 两行汇总：主力买/卖/净量 + 主力主买/被买/主卖 ==================== */
+/* 主力买/卖：优先用接口 title.mainbuy/mainsell（同花顺权威口径，单位元）；
+   其它数据源或缺失时按 ALL 逐笔按方向自算。主力净量=主力买-主力卖。
+   主力主买/被买/主卖：严格按 nature 分类求和（元），无该类记录时显示 0.00万。 */
+function renderFundRows(){
+  var ids=['fdMainBuy','fdMainSell','fdMainNet','fdZm','fdBm','fdZs'], els={};
+  for(var i=0;i<ids.length;i++){ els[ids[i]]=document.getElementById(ids[i]); }
+  if(!els.fdMainBuy) return;
+  var has=ALL && ALL.length>0;
+  var byDir={buy:0,sell:0}, byNature={'主力主买':0,'主力被买':0,'主力主卖':0,'主力被卖':0};
+  if(has){
+    for(var j=0;j<ALL.length;j++){
+      var r=ALL[j]||{}, a=Number(r.amount)||0;
+      byDir[r.dir===2?'buy':'sell'] += a;
+      if(byNature.hasOwnProperty(r.nature)) byNature[r.nature] += a;
+    }
+  }
+  var mainBuy  = (TITLE_MAIN_BUY  !== null && TITLE_MAIN_BUY  !== undefined) ? TITLE_MAIN_BUY  : byDir.buy;
+  var mainSell = (TITLE_MAIN_SELL !== null && TITLE_MAIN_SELL !== undefined) ? TITLE_MAIN_SELL : byDir.sell;
+  var net = mainBuy - mainSell;
+  var put=function(el,txt,cls){ if(!el) return; el.textContent=txt; if(cls) el.className=cls; };
+  put(els.fdMainBuy,  has?fmtWan(mainBuy):'—');
+  put(els.fdMainSell, has?fmtWan(mainSell):'—');
+  put(els.fdMainNet,  has?fmtWan(net):'—', net>=0?'r':'g');
+  put(els.fdZm, has?fmtWan(byNature['主力主买']):'—');
+  put(els.fdBm, has?fmtWan(byNature['主力被买']):'—');
+  put(els.fdZs, has?fmtWan(byNature['主力主卖']):'—');
+}
+
+/* ==================== 渲染 ==================== */
+function renderAll(){
+  /* 左栏三块始终可见，必渲染 */
+  renderSummary();
+  renderTier();
+  renderDetail();
+  /* 右栏三视图互斥：只渲染当前可见视图，隐藏视图切过去时由 showView 按需重绘，避免无谓计算 */
+  var chart = document.getElementById('chartPanel');
+  var lhb   = document.getElementById('lhbPanel');
+  if(lhb && lhb.classList.contains('open')){
+    /* 龙虎榜视图：数据由 loadLhb 独立管理，此处无需重绘 */
+  }else if(chart && chart.classList.contains('open')){
+    renderChart();
+    renderDistNet();
+    renderFundRows();
+  }else{
+    renderStat();
+  }
+}
+
+function renderSummary(){
+  var buy=0, sell=0;
+  VIEW.forEach(function(r){ if(r.dir===2) buy+=r.amount; else sell+=r.amount; });
+  var net = buy - sell;
+  document.getElementById('sumBuy').textContent = fmtBig(buy);
+  document.getElementById('sumSell').textContent = fmtBig(sell);
+  var el = document.getElementById('sumNet');
+  el.textContent = (net>=0?'':'-') + fmtBig(Math.abs(net));
+  el.className = net>=0 ? 'r' : 'g';
+}
+
+function renderTier(){
+  /* 分档表基于「仅按性质筛选后」的全量数据：展示完整档位分布，
+     不受金额/手数档位选择框的二次筛选影响，两个维度互不冲突 */
+  var base = ALL.filter(function(r){
+    if(FILTER==='buy'  && !(/买/.test(r.nature) || r.dir===2)) return false;
+    if(FILTER==='sell' && !(/卖/.test(r.nature) || r.dir===1)) return false;
+    return true;
+  });
+
+  /* ---- 成交额分档表：>1000万 / 500-1000万 / 300-500万 / 100-300万，净额单位万元 ---- */
+  var ha = '<thead><tr><th>成交额</th><th>买单</th><th>卖单</th><th>净额</th></tr></thead><tbody>';
+  AMT_TIERS.forEach(function(t){
+    var bc=0, sc=0, ba=0, sa=0;
+    base.forEach(function(r){
+      if(!t.test(r.amount)) return;
+      if(r.dir===2){ bc++; ba+=r.amount; } else { sc++; sa+=r.amount; }
+    });
+    var net = ba - sa;
+    ha += '<tr><td>'+t.label+'</td><td>'+bc+'笔</td><td>'+sc+'笔</td>'
+        + '<td>'+(net>=0?'':'-')+(Math.abs(net)/1e4).toFixed(2)+'万</td></tr>';
+  });
+  ha += '</tbody>';
+  document.getElementById('tierAmtTable').innerHTML = ha;
+
+  /* ---- 成交量分档表：>6000 / 3000-6000 / 1000-3000 / 500-1000 手，净额单位手 ---- */
+  var hv = '<thead><tr><th>成交量</th><th>买单</th><th>卖单</th><th>净额</th></tr></thead><tbody>';
+  VOL_TIERS.forEach(function(t){
+    var bc=0, sc=0, bv=0, sv=0;
+    base.forEach(function(r){
+      if(!t.test(r.vol)) return;
+      if(r.dir===2){ bc++; bv+=r.vol; } else { sc++; sv+=r.vol; }
+    });
+    var net = bv - sv;
+    hv += '<tr><td>'+t.label+'</td><td>'+bc+'笔</td><td>'+sc+'笔</td>'
+        + '<td>'+(net>=0?'':'-')+Math.abs(net)+'手</td></tr>';
+  });
+  hv += '</tbody>';
+  document.getElementById('tierVolTable').innerHTML = hv;
+}
+
+function renderDetail(){
+  var h = '<thead><tr>'
+        + '<th class="sortable" data-sort="time">成交时间 <span class="arrow">'
+        + (SORT.field==='time' ? (SORT.dir==='desc'?'▼':'▲') : '')+'</span></th>'
+        + '<th>大单性质</th>'
+        + '<th class="sortable" data-sort="vol">成交量 <span class="arrow">'
+        + (SORT.field==='vol' ? (SORT.dir==='desc'?'▼':'▲') : '')+'</span></th>'
+        + '<th class="sortable" data-sort="amount">金额 <span class="arrow">'
+        + (SORT.field==='amount' ? (SORT.dir==='desc'?'▼':'▲') : '')+'</span></th>'
+        + '<th class="sortable" data-sort="price">价格 <span class="arrow">'
+        + (SORT.field==='price' ? (SORT.dir==='desc'?'▼':'▲') : '')+'</span></th>'
+        + '</tr></thead><tbody>';
+  if(!VIEW.length){
+    h += '<tr><td colspan="5" class="empty">暂无数据</td></tr>';
+  }else{
+    VIEW.forEach(function(r){
+      /* 四种性质：主买=大红 / 被买=小红 / 主卖=大绿 / 被卖=小绿 */
+      var cls = NATURE_COLOR[r.nature] || (/买/.test(r.nature) ? 'n-zm' : 'n-zs');
+      h += '<tr><td class="t">'+escHtml(r.time)+'</td>'
+         + '<td class="'+cls+'">'+escHtml(r.nature)+'</td>'
+         + '<td class="p">'+r.vol+'手</td>'
+         + '<td class="r">'+fmtWan(r.amount)+'</td>'
+         + '<td>'+Number(r.price).toFixed(2)+'</td></tr>';
+    });
+  }
+  h += '</tbody>';
+  var tb = document.getElementById('detailTable');
+  tb.innerHTML = h;
+  bindSort(tb);
+}
+
+function renderStat(){
+  var map = {};
+  VIEW.forEach(function(r){
+    if(r.vol < STAT_MIN) return;           /* 手数阈值：只统计 ≥ 阈值的单，不影响左栏明细 */
+    var k = r.vol;
+    if(!map[k]) map[k] = { vol:k, bc:0, ba:0, sc:0, sa:0 };
+    if(r.dir===2){ map[k].bc++; map[k].ba += r.amount; }
+    else { map[k].sc++; map[k].sa += r.amount; }
+  });
+  var rows = Object.keys(map).map(Number).map(function(k){ return map[k]; });
+  /* 排序：high=该字段降序，low=该字段升序，orig=原始（按成交量降序） */
+  var f = STAT_SORT.field, d = STAT_SORT.dir;
+  if(f && d==='high')      rows.sort(function(a,b){ return b[f]-a[f]; });
+  else if(f && d==='low')  rows.sort(function(a,b){ return a[f]-b[f]; });
+  else                     rows.sort(function(a,b){ return b.vol-a.vol; });
+  /* 表头：可点击，当前排序列显示状态箭头（▼高 / ▲低 / 原始不显示） */
+  function arrow(key){
+    if(STAT_SORT.field!==key) return '';
+    return STAT_SORT.dir==='high' ? ' <span class="arrow">▼</span>'
+         : (STAT_SORT.dir==='low' ? ' <span class="arrow">▲</span>' : '');
+  }
+  var cols=[['vol','成交量'],['bc','买单'],['ba','金额(买单)'],['sc','卖单'],['sa','金额(卖单)']];
+  var h = '<thead><tr>';
+  for(var ci=0;ci<cols.length;ci++){
+    h += '<th class="sortable" data-stat-sort="'+cols[ci][0]+'">'+cols[ci][1]+arrow(cols[ci][0])+'</th>';
+  }
+  h += '</tr></thead><tbody>';
+  if(!rows.length){
+    h += '<tr><td colspan="5" class="empty">暂无数据</td></tr>';
+  }else{
+    rows.forEach(function(m){
+      h += '<tr><td>'+m.vol+'手</td><td>'+m.bc+'笔</td><td>'+fmtWan(m.ba)+'</td>'
+         + '<td>'+m.sc+'笔</td><td>'+fmtWan(m.sa)+'</td></tr>';
+    });
+  }
+  h += '</tbody>';
+  var tb = document.getElementById('statTable');
+  tb.innerHTML = h;
+  bindStatSort(tb);
+}
+/* 大单统计表头点击：高 → 低 → 原始 → 高 … 三态循环；换列从「高」开始 */
+function bindStatSort(tb){
+  var ths = tb.querySelectorAll('th[data-stat-sort]');
+  for(var i=0;i<ths.length;i++){
+    (function(th){
+      th.onclick = function(){
+        var f = th.getAttribute('data-stat-sort');
+        if(STAT_SORT.field===f){
+          if(STAT_SORT.dir==='high') STAT_SORT.dir='low';
+          else if(STAT_SORT.dir==='low') STAT_SORT.dir='orig';
+          else STAT_SORT.dir='high';
+        }else{
+          STAT_SORT.field=f; STAT_SORT.dir='high';
+        }
+        renderStat();
+      };
+    })(ths[i]);
+  }
+}
+
+function bindSort(tb){
+  var ths = tb.querySelectorAll('th[data-sort]');
+  for(var i=0;i<ths.length;i++){
+    (function(th){
+      th.onclick = function(){
+        var f = th.getAttribute('data-sort');
+        if(SORT.field===f) SORT.dir = (SORT.dir==='desc'?'asc':'desc');
+        else { SORT.field=f; SORT.dir='desc'; }
+        sortView();
+        renderDetail();
+      };
+    })(ths[i]);
+  }
+}
+
+/* ==================== 双向联动：通达信 ⇄ 本页 ====================
+   复用本外挂体系既有协议（与财联社vip.html / 开盘红大单监控.html 同源）：
+   方向① 通达信 → 本页：地址栏 token（?code= / ##xxxxxx## / #xxxxxx）变化即跟随
+   方向② 本页 → 通达信：三通道并行，互不依赖
+     ① 保留域名  隐藏 iframe → http://www.treeid/code_六位代码 （内嵌浏览器拦截切个股，本页不跳走）
+     ② 备用协议  隐藏 iframe → tdx://市场位+六位代码
+     ③ 本地后台  XHR → http://127.0.0.1:8800/api/health 探测 + /api/jump?code= （外部浏览器也能用）
+   三条通道同时发出，任一生效即联动成功；不导航当前页，普通浏览器打开也不白屏。 */
+
+function validCode(c){ return /^\d{6}$/.test(c||'') && !/^(000000|999999|123456)$/.test(c||''); }
+
+function tdxStockFromUrl(){
+  var href = location.href || '';
+  var m = href.match(/[?&](?:code|stock|CODE|symbol)=(\d{6})/i);
+  if(m && validCode(m[1])) return m[1];
+  m = href.match(/##(\d{6})##/);
+  if(m && validCode(m[1])) return m[1];
+  m = (location.hash||'').match(/#(\d{6})/);
+  if(m && validCode(m[1])) return m[1];
+  return null;
+}
+
+function tdxMarket(c){
+  var f = String(c).charAt(0);
+  if(f==='6') return '1';
+  if(f==='0'||f==='3') return '0';
+  if(f==='4'||f==='8'||f==='9') return '2';
+  return '0';
+}
+
+function setLinkState(on, text){
+  var el = document.getElementById('linkState');
+  el.className = on ? 'on' : 'off';
+  el.textContent = text;
+}
+
+function toast(msg, isErr){
+  var t = document.getElementById('toast');
+  t.textContent = msg;
+  t.className = 'show' + (isErr ? ' err' : '');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(function(){ t.className = ''; }, 3500);
+}
+
+/* 换股：更新输入框 + 清空旧数据 + 重新拉真实逐笔 */
+function switchStock(code, reason){
+  if(!validCode(code)) return;
+  document.getElementById('codeInput').value = code;
+  STOCK = code;
+  TITLE_MAIN_BUY = TITLE_MAIN_SELL = null;
+  ALL=[]; VIEW=[]; apply();
+  setTitle('股票', code);
+  setStatus((reason||'联动切换') + '：' + code + '，正在拉取同花顺真实大单…');
+  query();  /* 龙虎榜联动已统一收敛到 query()：面板正显示时会随换股重新拉取真实龙虎榜，避免重复请求 */
+}
+
+/* 方向①：跟随地址栏 token（通达信内嵌浏览器切换个股时触发） */
+function watchTdxLink(){
+  if(!LINK_ON) return;
+  var c = tdxStockFromUrl();
+  if(c == null){ return; }            // 地址栏无联动码 → 保持手动
+  if(c !== _seenUrlCode){
+    _seenUrlCode = c;
+    switchStock(c, '通达信联动');
+  }
+}
+
+/* ---------- 方向②：三通道推送到通达信 ---------- */
+function hiddenFrame(url){
+  try{
+    var f = document.createElement('iframe');
+    f.setAttribute('style','display:none;width:0;height:0;border:0');
+    f.setAttribute('src', url);
+    (document.body||document.documentElement).appendChild(f);
+    setTimeout(function(){ if(f.parentNode) f.parentNode.removeChild(f); }, 1800);
+  }catch(e){}
+}
+
+function xhrGet(url, cb){
+  if(typeof XMLHttpRequest==='undefined'){ cb(null); return; }
+  try{
+    var x = new XMLHttpRequest(), done=false;
+    function finish(txt){ if(done) return; done=true; cb(txt); }
+    x.open('GET', url, true); x.timeout = 1200;
+    x.onreadystatechange = function(){
+      if(x.readyState===4) finish(x.status>=200 && x.status<300 ? x.responseText : null);
+    };
+    x.ontimeout = function(){ finish(null); };
+    x.onerror = function(){ finish(null); };
+    x.send();
+  }catch(e){ cb(null); }
+}
+
+/* 后台探测：同源（http打开）优先，其次本机 8800；失败一次即永久关闭该通道 */
+function probeBackend(cb){
+  if(TDX_BACKEND!==0){ cb(TDX_BACKEND===1); return; }
+  var bases = [];
+  if(location.protocol==='http:'||location.protocol==='https:') bases.push('');
+  bases.push('http://127.0.0.1:8800');
+  var i = 0;
+  function step(){
+    if(i>=bases.length){ TDX_BACKEND=-1; cb(false); return; }
+    var b = bases[i++];
+    xhrGet(b + '/api/health?_=' + Date.now(), function(txt){
+      if(txt){
+        try{
+          var j = JSON.parse(txt);
+          if(j && j.ok){ TDX_BACKEND=1; TDX_BASE=b; cb(true); return; }
+        }catch(e){}
+      }
+      step();
+    });
+  }
+  step();
+}
+
+/* 页面初始化时静默探测一次，更新通道徽标（不打扰用户） */
+(function probeOnce(){
+  probeBackend(function(ok){
+    if(ok) setLinkState(true, '通道：本地后台已就绪');
+    else setLinkState(false, '通道：内嵌浏览器 / treeid');
+  });
+})();
+
+function backendJump(c, name){
+  if(TDX_BACKEND!==1) return;
+  xhrGet(TDX_BASE + '/api/jump?code=' + c + '&_=' + Date.now(), function(txt){
+    if(!txt) return;
+    try{
+      var j = JSON.parse(txt);
+      if(j && j.ok) toast('✓ 通达信已切换 ' + c + (name?' '+name:'') + '（本地后台）');
+    }catch(e){}
+  });
+}
+
+/* 主推送：三通道并行。code 来自输入框或已查询股票 */
+function linkTdx(){
+  var code = (document.getElementById('codeInput').value.match(/(\d{6})/)||[])[1]
+             || (validCode(STOCK) ? STOCK : '');
+  if(!validCode(code)){ toast('请先输入 6 位股票代码', true); return; }
+  var now = Date.now();
+  if(code===lastLinkCode && now-lastLinkAt<400) return;
+  lastLinkCode = code; lastLinkAt = now;
+  if(!validCode(STOCK) || STOCK!==code){ STOCK = code; setTitle('股票', code); }
+
+  var nm = STOCK_NAME || '';
+  hiddenFrame('http://www.treeid/code_' + code);      // ① 内嵌浏览器拦截
+  hiddenFrame('tdx://' + tdxMarket(code) + code);     // ② 备用协议
+  toast('已推送 ' + code + (nm?' '+nm:'') + ' 到通达信（若在通达信内打开会自动切换）');
+  /* ③ 后台补充：本次是用户主动点击，若之前探测失败但工具现已启动，给一次重试机会 */
+  if(TDX_BACKEND===-1) TDX_BACKEND = 0;
+  probeBackend(function(ok){
+    if(ok){ setLinkState(true, '通道：本地后台已就绪'); backendJump(code, nm); }
+  });
+}
+
+/* 兼容旧调用名 */
+var jumpTDX = linkTdx;
+
+/* ==================== 龙虎榜（开盘啦接口 + 游资席位速识） ====================
+   数据源：applhb.longhuvip.com GetNewOneStockInfo（CORS 允许浏览器直连）
+   不带 Time 返回最新上榜明细 + OnTimeList 全部上榜日期；带 Time 查指定日期。
+   游资标签库 YYZ_TAG_LIST 原样提取自 kph龙虎榜A.html。 */
+var YYZ_TAG_LIST = [
+    { tag: '超级资金', seats: ['国泰海通证券武汉紫阳东路证券营业部','国泰海通证券北京知春路证券营业部','国泰海通证券上海分公司','国泰海通证券上海松江区中山东路证券营业部','华泰证券深圳彩田路证券营业部']},
+    { tag: '砸盘王', seats: ['国新证券北京分公司','中国银河证券三亚迎宾路证券营业部','国信证券浙江互联网分公司']},
+    { tag: '开源五鬼', seats: ['开源证券西安西大街证券营业部','开源证券西安太华路证券营业部','开源证券西安曲江新区分公司','开源证券西安高新成章路证券营业部','开源证券徐州分公司证券营业部']},
+    { tag: '超级小号', seats: ['国泰海通证券总部','中信证券上海分公司','国泰海通证券湛江万豪世家证券营业部','华泰证券上海黄浦区来福士广场证券营业部','国泰海通证券上海静安区新闸路证券营业部']},
+    { tag: '超级新号', seats: ['国泰海通证券北京团结湖证券营业部','中航证券有限公司南昌九洲大街证券营业部','国泰海通证券上海长宁区天山路证券营业部','国泰海通证券成都龙腾东路证券营业部','国联民生证券宁波分公司','华泰证券股份有限公司长沙湘江中路证券营业部'
+,'华泰证券股份有限公司长沙湘江中路证券营业部']},
+    { tag: '外资游资', seats: ['高盛（中国）证券有限责任公司上海浦东新区世纪大道证券营业部','摩根大通证券（中国）有限公司上海银城中路证券营业部','瑞银证券有限责任公司上海花园石桥路证券营业部']},
+    { tag: '紫阳东路', seats: ['国泰海通证券武汉紫阳东路证券营业部']},
+    { tag: '知春路', seats: ['国泰海通证券北京知春路证券营业部']},
+    { tag: 'Asking', seats: ['兴业证券福州湖东路证券营业部']},
+    { tag: 'N周二', seats: ['中信证券杭州凤起路证券营业部']},
+    { tag: '一日游', seats: ['财富证券有限责任公司杭州庆春路证券营业部','国金证券上海奉贤区金碧路证券营业部','国金证券上海互联网证券分公司','平安证券深圳深南东路罗湖商务中心证券营业部','财信证券杭州庆春路证券营业部']},
+    { tag: 'bike700', seats: ['国泰君安证券南宁民族大道证券营业部','国泰海通证券南宁民族大道证券营业部']},
+    { tag: 'zhouyu1933', seats: ['长城证券仙桃钱沟路证券营业部']},
+    { tag: '一瞬流光', seats: ['浙商证券海宁水月亭西路证券营业部','中泰证券湖北分公司','华鑫证券有限责任公司上海宛平南路证券营业部','华泰证券上海武定路证券营业部','华鑫证券有限责任公司上海松江路证券营业部']},
+    { tag: '三板组', seats: ['粤开证券广州分公司','招商证券武汉中北路证券营业部','中信建投证券武汉中北路证券营业部','天风证券江阴人民东路证券营业部','华鑫证券有限责任公司深圳益田路证券营业部','联储证券宁波分公司','华源证券深圳分公司','中信建投证券深圳深南中路中核大厦证券营业部','中国银河证券深圳水贝证券营业部','招商证券深圳建安路证券营业部','华林证券深圳民田路证券营业部','华林证券深圳福华三路证券营业部','信达证券温州瓯江路证券营业部','中邮证券有限责任公司温州证券营业部','广发证券茂名双山七路福地大厦证券营业部','万联证券云南分公司','万联证券深圳分公司','光大证券武汉中北路证券营业部','五矿证券有限公司深圳金田路证券营业部','华鑫证券有限责任公司上海徐汇区瑞平路证券营业部','华泰证券上海源深路证券营业部']},
+    { tag: '上塘路', seats: ['财通证券杭州上塘路证券营业部','财通证券杭州体育场路证券营业部','联储证券有限责任公司浙江分公司','联储证券有限责任公司杭州环城北路证券营业部','财通证券杭州体育馆路证券营业部','财通证券嘉兴分公司']},
+    { tag: '新闸路', seats: ['中国银河证券上海新闸路证券营业部','东吴证券上海新闸路证券营业部']},
+    { tag: '中山东路', seats: ['国泰海通证券上海松江中山东路证券营业部']},
+    { tag: '彩田路', seats: ['华泰证券深圳彩田路证券营业部']},
+    { tag: '上海超短帮', seats: ['东方证券无锡新生路证券营业部','东方证券义乌工人西路证券营业部','东方证券上海浦东新区银城中路证券营业部','东方证券义乌宾王路证券营业部','国泰海通证券上海静安区新闸路证券营业部','国泰海通证券济宁吴泰闸路证券营业部','申万宏源证券有限公司上海闵行区东川路证券营业部','国金证券上海静安区南京西路证券营业部']},
+    { tag: '世纪大街', seats: ['中国银河证券庄河世纪大街证券营业部']},
+    { tag: '东亚前海上分', seats: ['东亚前海证券有限责任公司上海分公司']},
+    { tag: '东北猛男', seats: ['广发证券辽阳民主路证券营业部']},
+    { tag: '乔帮主', seats: ['招商证券深圳蛇口工业三路证券营业部','招商证券深圳蛇口工业七路证券营业部']},
+    { tag: '六一中路', seats: ['招商证券福州六一中路证券营业部','华泰证券福州六一中路证券营业部']},
+    { tag: '交易猿', seats: ['华泰证券天津东丽开发区二纬路证券营业部','东北证券武汉香港路证券营业部','中信证券杭州凤起路证券营业部','华泰证券苏州吴中大道证券营业部','华泰证券岳阳岳阳大道证券营业部']},
+    { tag: '余哥', seats: ['财通证券普陀山证券营业部','申港证券湖北分公司','申港证券江苏分公司','甬兴证券有限公司四川分公司','甬兴证券有限公司慈溪新城大道北路证券营业部','申港证券杭州分公司','华泰证券武汉新华路证券营业部','中信证券福州关山大道证券营业部','财通证券杭州上塘路证券营业部','甬兴证券有限公司安徽分公司','联储证券上海中山西路证券营业部']},
+    { tag: '佛山系', seats: ['国泰海通证券三亚迎宾路证券营业部','中国银河证券三亚迎宾路证券营业部','长江证券佛山普澜二路证券营业部','长江证券佛山南海大道证券营业部','长江证券惠州金山湖证券营业部','方正证券北京安定门外大街证券营业部','国盛证券有限责任公司佛山分公司','国泰君安证券顺德大良证券营业部','海通证券广州珠江西路证券营业部','华泰证券广州兴民路证券营业部','湘财证券佛山星辰路证券营业部','国泰海通证券顺德大良证券营业部','国泰海通证券广州珠江西路证券营业部','中信证券佛山桂澜中路证券营业部','光大证券佛山季华六路证券营业部','华泰证券佛山灯湖东路证券营业部','广发证券佛山汾江中路证券营业部','长城证券佛山南海大道证券营业部']},
+    { tag: '作手新一', seats: ['国泰君安证券南京太平南路证券营业部','国泰海通证券南京太平南路证券营业部','中信建投证券南京中央路证券营业部','中国中金财富证券有限公司南京中央路证券营业部','国泰君安证券南京金融城证券营业部','国泰海通证券南京金融城证券营业部','华泰证券南京分公司','南京证券南京洪武路证券营业部']},
+    { tag: '列夫', seats: ['海通证券绍兴劳动路证券营业部','国泰海通证券绍兴劳动路证券营业部']},
+    { tag: '北京帮', seats: ['光大证券北京东中街证券营业部','广发证券潮州潮枫路证券营业部','万和证券成都蜀汉路证券营业部','中国银河证券北京朝阳门北大街证券营业部','海通证券北京知春路证券营业部','招商证券北京车公庄西路证券营业部']},
+    { tag: '毛老板', seats: ['方正证券乐山龙游路证券营业部','广发证券上海浦东新区东方路证券营业部','国泰海通证券北京国贸证券营业部','国泰君安证券北京光华路证券营业部','国泰海通证券北京光华路证券营业部']},
+    { tag: '北京炒家', seats: ['长城证券绵阳飞云大道证券营业部','长城证券锦阳飞云大道证券营业部']},
+    { tag: '华鑫宁波分', seats: ['华鑫证券有限责任公司宁波分公司']},
+    { tag: '古北路', seats: ['中信证券上海古北路证券营业部','中信证券上海红宝石路证券营业部','中信证券上海牡丹江路证券营业部','中信证券上海凯滨路证券营业部']},
+    { tag: '呼家楼', seats: ['广发证券北京建外大街证券营业部','南京证券绍兴人民东路证券营业部','中信证券北京总部证券营业部','中信证券北京呼家楼证券营业部','中信证券上海凯滨路证券营业部','中信建投证券北京中信大厦证券营业部','中信建投证券北京东城分公司','中信建投证券北京广渠门内大街证券营业部','中信建投证券北京朝阳门证券营业部','中信建投证券北京朝阳大街证券营业部']},
+    { tag: '大小说家', seats: ['中信建投证券福州东街证券营业部']},
+    { tag: '孙哥', seats: ['光大证券杭州庆春路证券营业部','中信证券上海瑞金南路证券营业部','中信证券上海牡丹江路证券营业部','中信证券上海溧阳路证券营业部','中信证券上海淮海中路证券营业部','中信证券上海古北路证券营业部','中信证券上海分公司']},
+    { tag: '宁波和源路', seats: ['甬兴证券有限公司宁波和源路证券营业部']},
+    { tag: '陆大宝', seats: ['国盛证券有限责任公司宁波桑田路证券营业部']},
+    { tag: '桑田路小号', seats: ['华泰证券宁波柳汀街证券营业部','中信证券宁波和义路证券营业部','财通证券宁波天童北路证券营业部']},
+    { tag: '小棉袄', seats: ['上海证券有限责任公司上海分公司','财通证券杭州解放东路证券营业部']},
+    { tag: '小鳄鱼', seats: ['长江证券上海世纪大道证券营业部','东方证券上海浦东新区源深路证券营业部','国元证券上海中山北路证券营业部','南京证券南京大钟亭证券营业部','天风证券上海兰花路证券营业部','天风证券深圳分公司','中信建投证券南京太平南路证券营业部','中国中金财富证券有限公司南京太平南路证券营业部','中国中金财富证券有限公司靖江人民南路证券营业部','中国中金财富证券有限公司南京龙蟠中路证券营业部','中国中投证券有限责任公司南京太平南路证券营业部','华泰证券上海武定路证券营业部']},
+    { tag: '屠文斌', seats: ['中国银河证券上海杨浦区靖宇东路证券营业部']},
+    { tag: '山东帮', seats: ['东海证券厦门祥福路证券营业部','东方证券厦门仙岳路证券营业部','方正证券温州小南路证券营业部','广发证券荣成石岛证券营业部','国海证券济宁邹城市太平东路证券营业部','国海证券济南历山路证券营业部','国海证券泰安擂鼓石大街证券营业部','国海证券山东分公司','华泰证券厦门厦禾路证券营业部','中泰证券荣成石岛黄海中路证券营业部','中信证券（山东）有限责任公司荣成成山大道证券营业部','中信证券厦门莲岳路证券营业部','中信证券厦门分公司','中泰证券荣成石岛证券营业部','国投证券厦门湖滨东路证券营业部','中信证券临沂上海路证券营业部']},
+    { tag: '广东帮', seats: ['财通证券温岭中华路证券营业部','德邦证券上海岳州路证券营业部','华福证券有限责任公司厦门湖滨南路证券营业部','申万宏源证券有限公司杭州密渡桥路证券营业部','申万宏源证券有限公司上海黄浦区中华路证券营业部']},
+    { tag: '徐晓', seats: ['国元证券上海虹桥路证券营业部','光大证券宁波解放南路证券营业部']},
+    { tag: '徐留胜', seats: ['华泰证券深圳益田路证券营业部']},
+    { tag: '成泉系', seats: ['华泰证券北京西三环国际财经中心证券营业部','中国国际金融北京建国门外大街证券营业部','中泰证券北京建国门外大街证券营业部','中信证券北京金融大街证券营业部']},
+    { tag: '成都系', seats: ['国联证券成都锦城大道证券营业部','国融证券青岛秦岭路证券营业部','国泰君安证券成都天府二街证券营业部','宏信证券有限责任公司成都天府大道北段证券营业部','华泰证券成都南一环路第二证券营业部','中国银河证券成都科华北路证券营业部','中信证券（山东）有限责任公司淄博分公司','中信建投证券成都马家花园证券营业部','国泰海通证券成都天府二街证券营业部','国泰君安证券成都北一环路证券营业部','国泰海通证券成都北一环路证券营业部','华泰证券成都南一环路证券营业部','华泰证券成都蜀金路证券营业部','国泰海通证券成都建设路证券营业部','中信证券成都天府大道北段证券营业部']},
+    { tag: '拉萨天团', seats: ['东方财富证券拉萨团结路第一证券营业部','东方财富证券拉萨团结路第二证券营业部','东方财富证券拉萨东环路第一证券营业部','东方财富证券拉萨东环路第二证券营业部','东方财富证券拉萨金融城南环路证券营业部','东方财富证券昌都两江大道证券营业部','东方财富证券拉萨东城区江苏大道证券营业部','东方财富证券山南香曲东路证券营业部','东方财富证券拉萨达孜区虎峰大道证券营业部']},
+    { tag: '撬板王', seats: ['兴业证券苏州分公司','兴业证券深圳分公司']},
+    { tag: '敢死队', seats: ['广发证券上海浦东新区东方路证券营业部','国泰君安证券宁波彩虹北路证券营业部','海通证券上海建国西路证券营业部','中泰证券上海建国中路证券营业部','国泰海通证券宁波彩虹北路证券营业部','国泰海通证券上海建国西路证券营业部']},
+    { tag: '新生代', seats: ['安信证券广州猎德大道证券营业部','华泰证券上海牡丹江路证券营业部','银泰证券有限责任公司成都顺城大街证券营业部','中信证券莱州文化东路证券营业部','国投证券广州猎德大道证券营业部']},
+    { tag: '新股高手', seats: ['国信证券南京洪武路证券营业部']},
+    { tag: '方新侠', seats: ['广发证券西安南广济街证券营业部','国投证券西安曲江池南路证券营业部','兴业证券陕西分公司','中信证券西安朱雀大街证券营业部','华泰证券西安丈八东路证券营业部','中国银河证券西安西大街证券营业部','中信证券西安南二环东段证券营业部']},
+    { tag: '机构专用', seats: ['机构专用']},
+    { tag: '杭州帮', seats: ['光大证券杭州延安路证券营业部','西南证券杭州庆春东路证券营业部','兴业证券上海金陵东路证券营业部','中信建投证券杭州庆春路证券营业部','中国银河证券杭州天城东路证券营业部','中国银河证券杭州新塘路证券营业部','中信证券杭州庆春路证券营业部']},
+    { tag: '深南路', seats: ['国投证券深圳深南东路证券营业部','东方财富证券深圳深南东路证券营业部']},
+    { tag: '金田路', seats: ['申万宏源证券有限公司深圳金田路证券营业部','中天证券台州市府大道证券营业部','光大证券深圳金田路证券营业部']},
+    { tag: '欢乐海岸', seats: ['第一创业证券深圳总部证券营业部','广发证券深圳福华一路证券营业部','广发证券深圳民田路证券营业部','国金证券深圳深南大道证券营业部','华泰证券深圳海德三道证券营业部','华泰证券深圳分公司','华泰证券深圳侨香路智慧广场证券营业部','平安证券深圳金田路证券营业部','招商证券深圳深南大道车公庙证券营业部','中国中金财富证券有限公司云浮新兴东堤北路证券营业部','中天证券深圳民田路证券营业部','中泰证券深圳欢乐海岸证券营业部','中泰证券深圳宝源南路证券营业部','中泰证券深圳后海大道证券营业部','中泰证券深圳分公司','中信证券深圳科技园科苑路证券营业部','中信证券深圳后海证券营业部','中信证券深圳总部证券营业部','中国中金财富证券有限公司深圳宝安兴华路证券营业部','中信证券深圳分公司','中国国际金融云浮新兴东堤北路证券营业部']},
+    { tag: '歌神', seats: ['财通证券杭州体育馆证券营业部','兴业证券杭州体育场路证券营业部','中信证券杭州市金城路证券营业部','中信证券杭州金城路证券营业部','中信证券杭州市心南路证券营业部','中国中金财富证券有限公司杭州江河汇证券营业部']},
+    { tag: '正经哥', seats: ['东海证券常州劳动西路证券营业部']},
+    { tag: '沪深股通', seats: ['沪股通专用','深股通专用']},
+    { tag: '流沙河', seats: ['中信建投证券杭州环球中心证券营业部','招商证券北京车公庄西路证券营业部','中国中金财富证券有限公司杭州环球中心证券营业部','华泰证券上海武定路证券营业部','中国银河证券绍兴证券营业部']},
+    { tag: '浙江帮', seats: ['九州证券厦门分公司','申万宏源证券有限公司瑞安安盛路证券营业部','万联证券广州番禺清河东路证券营业部','西部证券西安高新路证券营业部','西南证券西安高新路证券营业部','兴业证券石狮八七路证券营业部','浙商证券路桥南官大道证券营业部','华源证券厦门分公司']},
+    { tag: '涅槃重升', seats: ['长城证券资阳蜀乡大道证券营业部','上海证券有限责任公司苏州太湖西路证券营业部','上海证券有限责任公司苏州干将西路证券营业部','长城证券资阳娇子大道证券营业部']},
+    { tag: '消闲派', seats: ['国泰君安证券宜昌沿江大道证券营业部','国泰君安证券咸宁大道证券营业部','国泰君安证券岳阳南湖大道证券营业部','国泰君安证券宜昌珍珠路证券营业部','国泰海通证券宜昌沿江大道证券营业部','国泰海通证券咸宁大道证券营业部','国泰海通证券岳阳南湖大道证券营业部','国泰海通证券宜昌珍珠路证券营业部','国泰海通证券上海静安区新闸路证券营业部']},
+    { tag: '涪陵广场', seats: ['方正证券重庆金开大道证券营业部','中信建投证券重庆涪陵证券营业部']},
+    { tag: '深圳帮', seats: ['财通证券绍兴柯桥区钱清钱门大道证券营业部','恒泰证券深圳梅林路证券营业部','恒泰证券武汉新华路证券营业部','华龙证券深圳民田路证券营业部','华泰证券福州五一北路证券营业部']},
+    { tag: '温州帮', seats: ['财信证券上海大连路证券营业部','财富证券有限责任公司上海大连路证券营业部','第一创业证券青岛南京路证券营业部','海通证券杭州文化路证券营业部','华泰证券郑州经三路证券营业部','华鑫证券有限责任公司乐清双雁路证券营业部','平安证券上海零陵路证券营业部','申万宏源证券有限公司扬州扬子江中路证券营业部','申万宏源证券有限公司扬州分公司','申万宏源证券有限公司温州车站大道证券营业部','申万宏源证券有限公司西部福州古田路证券营业部','首创证券宁波河清北路证券营业部','西南证券温州汤家桥路证券营业部','银泰证券有限责任公司济南大纬二路证券营业部','国泰海通证券杭州文化路证券营业部','中国银河证券温州锦绣路证券营业部','国泰海通证券常州健身路证券营业部','平安证券浙江分公司','申万宏源证券有限公司青岛分公司','首创证券福州八一七路证券营业部','南京证券温州市府路证券营业部']},
+    { tag: '湖州劳动路', seats: ['华鑫证券有限责任公司湖州劳动路浙北金融中心证券营业部','华鑫证券有限责任公司深圳分公司','华鑫证券有限责任公司湖州大线场路证券营业部']},
+    { tag: '湖里大道', seats: ['兴业证券厦门湖里大道证券营业部']},
+    { tag: '万豪世家', seats: ['国泰海通证券湛江万豪世家证券营业部']},
+    { tag: '炒新一族', seats: ['华泰证券上海共和新路证券营业部','华泰证券上海普陀区江宁路证券营业部','华泰证券无锡解放路证券营业部','华泰证券无锡解放西路证券营业部','华泰证券上海静安区广中西路证券营业部']},
+    { tag: '炒股养家', seats: ['华泰证券上海茅台路证券营业部','华泰证券上海红宝石路证券营业部','华泰证券上海宛平南路证券营业部','华鑫证券有限责任公司马鞍山分公司','华鑫证券有限责任公司珠海海滨南路证券营业部','华鑫证券有限责任公司杭州飞云江路证券营业部','华鑫证券有限责任公司南昌红谷中大道证券营业部','华鑫证券有限责任公司北京菜市口大街证券营业部','华鑫证券有限责任公司上海莘庄证券营业部','华鑫证券有限责任公司上海茅台路证券营业部','华鑫证券有限责任公司上海红宝石路证券营业部','华鑫证券有限责任公司上海松江路证券营业部','华鑫证券有限责任公司上海宛平南路证券营业部','华鑫证券有限责任公司宁波沧海路证券营业部','华鑫证券有限责任公司江苏分公司','华鑫证券有限责任公司西安西大街证券营业部','华鑫证券有限责任公司海口海德路证券营业部','华鑫证券有限责任公司西安南二环证券营业部','华鑫证券有限责任公司上海新松江路证券营业部','华鑫证券有限责任公司海口滨海大道证券营业部','浙商证券绍兴解放北路证券营业部','华鑫证券有限责任公司上海分公司','华鑫证券有限责任公司宁波分公司']},
+    { tag: '唐汉若', seats: ['首创证券北京雍和宫证券营业部']},
+    { tag: '独股一剑', seats: ['华泰证券北京月坛南街证券营业部']},
+    { tag: '玉兰路', seats: ['东莞证券南京分公司']},
+    { tag: '王海祥', seats: ['财通证券绍兴人民中路证券营业部']},
+    { tag: '瑞鹤仙', seats: ['新时代证券宜昌东山大道证券营业部','中国银河证券宜昌新世纪证券营业部','中信建投证券宜昌解放路证券营业部','中信建投证券宜昌云集路证券营业部','诚通证券宜昌东山大道证券营业部']},
+    { tag: '申港广东', seats: ['东吴证券苏州干将东路证券营业部','申港证券广东分公司']},
+    { tag: '徐柏良', seats: ['东方证券上海肇嘉浜路证券营业部']},
+    { tag: '秋千', seats: ['财通证券台州临海杜桥滨海西路证券营业部']},
+    { tag: '章盟主', seats: ['财通证券杭州解放东路证券营业部','方正证券杭州延安路证券营业部','国泰海通证券长宁区江苏路证券营业部','国泰海通证券上海长宁区江苏路证券营业部','海通证券上海徐汇区建国西路证券营业部','中信证券杭州富春路证券营业部','中信证券杭州四季路证券营业部','中信证券杭州延安路证券营业部','中信证券义乌化工北路证券营业部','国泰海通证券上海徐汇区建国西路证券营业部','东方证券杭州龙井路证券营业部','国泰海通证券上海江苏路证券营业部','国泰海通证券上海海阳西路证券营业部','国泰海通证券宁波彩虹北路证券营业部','浙商证券杭州五星路证券营业部','银泰证券有限责任公司上海嘉善路证券营业部','银泰证券有限责任公司上海延安西路证券营业部']},
+    { tag: '粉葛', seats: ['东亚前海证券有限责任公司深圳分公司']},
+    { tag: '红岭路', seats: ['平安证券深圳分公司','平安证券深圳蛇口招商路招商大厦证券营业部','平安证券深圳蛇口招商大道/招商大厦证券营业部']},
+    { tag: '职业炒手', seats: ['国泰君安证券成都北一环路证券营业部','中信建投证券深圳创业证券营业部','中国中金财富证券有限公司深圳创业证券营业部','国金证券成都双元街证券营业部']},
+    { tag: '花呗哥', seats: ['中信建投证券南通工农北路证券营业部']},
+    { tag: '苏南帮', seats: ['长江证券武汉友谊路证券营业部','东莞证券浙江分公司','国泰君安证券南京中央路证券营业部','国泰君安证券深圳登良路证券营业部','海通证券南京广州路证券营业部','华泰证券宁波柳汀街证券营业部','华泰证券南宁中泰路证券营业部','华泰证券南京江宁天元中路证券营业部','华泰证券南京江宁天元东路证券营业部','华泰证券镇江句容华阳北路证券营业部','华泰证券南宁民族大道证券营业部','华泰证券无锡金融一街证券营业部','南京证券张家港东环路证券营业部','上海证券有限责任公司九江路证券营业部','上海证券有限责任公司南京胜太路证券营业部','天风证券深圳福华路证券营业部','中泰证券东营垦利胜兴路证券营业部','国泰海通证券南京中央路证券营业部','国泰海通证券深圳登良路证券营业部','国泰海通证券南京广州路证券营业部','中国银河证券北京中关村大街证券营业部','华泰证券苏州何山路证券营业部','中信证券苏州工业园区星海街证券营业部','东吴证券苏州西北街证券营业部','国联民生证券无锡人民中路证券营业部','东海证券无锡清扬路证券营业部','广发证券无锡清扬路证券营业部','中国银河证券北京学院南路证券营业部']},
+    { tag: '苏州帮', seats: ['东吴证券苏州西北街证券营业部','东吴证券常州通江中路证券营业部','广发证券吴江仲英大道证券营业部','海通证券杭州市心北路证券营业部','国泰海通证券杭州市心北路证券营业部']},
+    { tag: '江南神鹰', seats: ['光大证券金华宾虹路证券营业部']},
+    { tag: '著名刺客', seats: ['东莞证券北京分公司','国泰海通证券北京金融街证券营业部','海通证券北京阜外大街证券营业部','国泰海通证券北京阜外大街证券营业部','华泰证券上海武定路证券营业部','信达证券上海北外滩证券营业部']},
+    { tag: '葛卫东', seats: ['国泰君安证券上海分公司','国泰海通证券上海分公司','华泰证券上海共和新路证券营业部','中信证券上海浦东大道证券营业部']},
+    { tag: '西湖国贸', seats: ['财信证券杭州西湖国贸中心证券营业部']},
+    { tag: '赵晨', seats: ['中信建投证券无锡清扬路证券营业部','中国中金财富证券有限公司无锡清扬路证券营业部']},
+    { tag: '赵老哥', seats: ['华泰证券浙江分公司','湘财证券上海陆家嘴证券营业部','银泰证券有限责任公司上海嘉善路证券营业部','浙商证券绍兴分公司','浙商证券湖州双子大厦证券营业部','中国银河证券北京阜成路证券营业部','中国银河证券绍兴证券营业部','中国银河证券北京草成路证券营业部','中信证券杭州庆春路证券营业部','银泰证券有限责任公司上海长宁区延安西路证券营业部']},
+    { tag: '越王大道', seats: ['国泰君安证券河源越王大道证券营业部','国泰海通证券河源越王大道证券营业部']},
+    { tag: '量化席位', seats: ['北京高华证券有限责任公司北京金融大街证券营业部','瑞银证券有限责任公司上海花园石桥路证券营业部','中国国际金融上海淮海中路证券营业部','高盛（中国）证券有限责任公司上海浦东新区世纪大道证券营业部','摩根大通证券（中国）有限公司上海银城中路证券营业部','中信证券深圳滨海大道证券营业部','中国中金财富证券有限公司上海分公司','国泰君安证券总部','国泰海通证券总部','中信证券上海分公司','中信证券西安朱雀大街证券营业部','中国中金财富证券有限公司北京宋庄路证券营业部','华泰证券总部','国信证券浙江互联网分公司','国泰海通证券成都北一环路证券营业部','国泰海通证券重庆解放碑证券营业部','中国国际金融上海分公司','中国国际金融上海黄浦区湖滨路证券营业部','开源证券西安西大街证券营业部','开源证券西安高新成章路证券营业部','招商证券深圳深南东路证券营业部','长江证券上海都市路证券营业部']},
+    { tag: '量化打板', seats: ['开源证券西安太华路证券营业部','华鑫证券有限责任公司上海陆家嘴证券营业部','东方证券无锡梁清路证券营业部','华鑫证券有限责任公司上海分公司','东方证券常熟李闸路证券营业部','中泰证券常州惠国路证券营业部','中国中金财富证券有限公司深圳分公司','华鑫证券有限责任公司南京清凉门大街证券营业部','华鑫证券有限责任公司成都交子大道证券营业部','国信证券深圳泰然九路证券营业部','国新证券北京中关村大街证券营业部','国新证券长沙韶山路证券营业部','天风证券浙江分公司','开源证券云南分公司','开源证券西安曲江新区证券营业部','中国国际金融上海分公司']},
+    { tag: '陈小群', seats: ['长江证券江阴虹桥南路证券营业部','东亚前海证券有限责任公司苏州留园路证券营业部','中国银河证券大连黄河路证券营业部','中国银河证券大连金马路证券营业部','中国银河证券沈阳大北关街证券营业部']},
+    { tag: '隐形的翅膀', seats: ['中信建投证券广州体育东路证券营业部','中国中金财富证券有限公司广州体育东路证券营业部']},
+    { tag: '首板挖掘', seats: ['东莞证券深圳后海中心路证券营业部','东莞证券厦门分公司','湘财证券武汉友谊大道证券营业部']},
+    { tag: '龙飞虎', seats: ['华泰证券南京六合雄州西路证券营业部','华泰证券南京六合彤华街证券营业部']},
+    { tag: '鑫多多', seats: ['广发证券南京汉中路证券营业部','中泰证券烟台南大街证券营业部','中泰证券烟台正阳路证券营业部','川财证券有限责任公司北京分公司']},
+    { tag: '中山东路', seats: ['国泰海通证券上海松江区中山东路证券营业部']},
+    { tag: '92科比', seats: ['国泰君安证券泰州鼓楼南路证券营业部','兴业证券南京天元东路证券营业部','国盛证券有限责任公司宁波天童南路证券营业部']},
+    { tag: '宁波敢死队', seats: ['光大证券宁波解放南路证券营业部','中国银河证券宁波解放南路证券营业部','方正证券宁波解放北路证券营业部']},
+    { tag: '思明南路', seats: ['东亚前海证券有限责任公司上海分公司','东莞证券湖北分公司','东亚前海证券浙江分公司','东亚前海证券苏州分公司','国金证券成都新都区马超西路证券营业部']},
+    { tag: '金开大道', seats: ['方正证券重庆金开大道证券营业部','中信建投证券重庆涪陵证券营业部']},
+    { tag: '真爱坤', seats: ['国泰海通证券襄阳檀溪路证券营业部']},
+    { tag: '中关村', seats: ['中国银河证券北京中关村大街证券营业部']},
+    { tag: '总舵主', seats: ['国联民生证券慈溪影清路证券营业部','国联民生证券宁波财神殿南路证券营业部','广发证券深圳后海证券营业部']},
+    { tag: '腾得', seats: ['财通证券杭州上塘路证券营业部','财通证券温岭中华路证券营业部']},
+    { tag: '沪亭北路', seats: ['国泰君安证券上海沪亭北路证券营业部']},
+    { tag: '泰然九路', seats: ['国信证券深圳泰然九路证券营业部']},
+    { tag: '上海宝庆路', seats: ['东方证券上海宝庆路证券营业部']},
+    { tag: '杭州湖墅南路', seats: ['东吴证券杭州湖墅南路证券营业部']},
+    { tag: '宁波和义路', seats: ['中国银河证券宁波和义路证券营业部']},
+    { tag: '厦门美湖路', seats: ['华泰证券厦门美湖路证券营业部']},
+    { tag: '南京大钟亭', seats: ['南京证券南京江宁竹山路证券营业部']},
+    { tag: '苏南小路', seats: ['国联证券无锡人民中路证券营业部']},
+    { tag: '北京安外大街', seats: ['中信建投证券北京安外大街证券营业部']},
+    { tag: '猪肉荣', seats: ['华泰证券深圳益田路荣超商务中心证券营业部']},
+    { tag: '元芳', seats: ['财通证券温岭东辉路证券营业部']},
+    { tag: '北京月坛南街', seats: ['华泰证券北京月坛南街证券营业部']},
+    { tag: '绍兴人民东路', seats: ['南京证券绍兴人民东路证券营业部']},
+    { tag: '闽发系', seats: ['兴业证券福州湖东路证券营业部','兴业证券福州杨桥东路证券营业部']},
+    { tag: '周晨', seats: ['中金财富证券无锡清扬路证券营业部']},
+    { tag: '方文艳', seats: ['国泰海通证券上海江苏路证券营业部','国泰海通证券上海海阳西路证券营业部','中信证券杭州四季路证券营业部']},
+    { tag: '叶媛', seats: ['华泰证券厦门厦禾路证券营业部']},
+    { tag: '海棠', seats: ['国元证券上海虹桥路证券营业部']},
+    { tag: '隐秀路', seats: ['华鑫证券有限责任公司杭州隐秀路证券营业部']},
+    { tag: '飞云江路', seats: ['华鑫证券有限责任公司杭州飞云江路证券营业部']},
+    { tag: '肖海东', seats: ['金元证券成都二环路证券营业部']},
+    { tag: '葵花宝典', seats: ['国泰海通证券成都北一环路证券营业部']},
+    { tag: '肇嘉浜路', seats: ['东方证券上海肇嘉浜路证券营业部']},
+    { tag: '宋庄路', seats: ['中金财富证券北京宋庄路证券营业部']},
+    { tag: '东山大道', seats: ['诚通证券宜昌东山大道证券营业部']},
+    { tag: '潘日忠', seats: ['申万宏源证券莱西烟台路证券营业部','申万宏源证券青岛分公司','平安证券山东分公司','五矿证券有限公司青岛海尔路证券营业部']},
+    { tag: '青岛同安路', seats: ['甬兴证券青岛同安路证券营业部']},
+    { tag: '竞价抢筹', seats: ['中国银河证券北京中关村大街证券营业部']},
+    { tag: '潜伏小号', seats: ['东吴证券苏州相城大道证券营业部','国金证券成都双楠路证券营业部','广发证券广州昌岗中路证券营业部','华泰证券北京东三环北路证券营业部','中信建投证券河北分公司','国泰海通证券上海闵行区号文路证券营业部','中国国际金融北京建国门外大街证券营业部','华泰证券深圳前海证券营业部','湘财证券上海浦明路证券营业部','中信证券北京分公司','招商证券深圳益田路免税商务大厦证券营业部','中信证券深圳深南中路中信大厦证券营业部','东莞证券北京朝阳营业部','广发证券潮州潮枫路证券营业部','国金证券上海浦东新区桃林路证券营业部','华泰证券苏州时代广场证券营业部','申万宏源证券有限公司上海浦东新区张杨路证券营业部','中泰证券上海花园石桥路证券营业部','国联证券上海邯郸路证券营业部','安信证券上海世纪大道证券营业部','财通证券杭州文二西路证券营业部','长江证券武汉友谊大道证券营业部','光大证券宁波中山西路证券营业部','国元证券合肥金寨路证券营业部','平安证券深圳金田路证券营业部','方正证券长沙湘江中路证券营业部']}
+];
+
+var YYZ_EXACT={}, YYZ_NORM={};
+function normSeatName(s){
+  if(!s) return '';
+  s=String(s).trim();
+  s=s.replace(/股份有限公司|有限责任公司|有限公司/g,'');
+  s=s.replace(/证券营业部|营业部/g,'');
+  s=s.replace(/分公司/g,'');
+  s=s.replace(/[（）()]/g,'');
+  s=s.replace(/\s+/g,'');
+  return s;
+}
+(function buildYYZMap(){
+  for(var i=0;i<YYZ_TAG_LIST.length;i++){
+    var item=YYZ_TAG_LIST[i], cls='yzy-c'+(i%10);
+    for(var j=0;j<item.seats.length;j++){
+      var full=String(item.seats[j]).trim();
+      if(!full) continue;
+      var obj={text:item.tag,cls:cls};
+      if(!YYZ_EXACT[full]) YYZ_EXACT[full]=[];
+      var dup=false;
+      for(var x=0;x<YYZ_EXACT[full].length;x++){ if(YYZ_EXACT[full][x].text===obj.text){dup=true;break;} }
+      if(!dup) YYZ_EXACT[full].push(obj);
+      var norm=normSeatName(full);
+      if(!YYZ_NORM[norm]) YYZ_NORM[norm]=[];
+      var dup2=false;
+      for(var y=0;y<YYZ_NORM[norm].length;y++){ if(YYZ_NORM[norm][y].text===obj.text){dup2=true;break;} }
+      if(!dup2) YYZ_NORM[norm].push(obj);
+    }
+  }
+})();
+function getYYZTags(name){
+  if(!name) return '';
+  var list=YYZ_EXACT[name];
+  if(!list||!list.length) list=YYZ_NORM[normSeatName(name)];
+  if(!list||!list.length) return '';
+  var h='';
+  for(var i=0;i<list.length;i++) h+='<span class="yzy-tag '+list[i].cls+'">'+list[i].text+'</span>';
+  return h;
+}
+function lhbMoney(num){
+  var v=parseFloat(num);
+  if(isNaN(v)) return '0';
+  var a=Math.abs(v);
+  if(a>=100000000) return (v/100000000).toFixed(2)+'亿';
+  if(a>=10000) return (v/10000).toFixed(0)+'万';
+  return String(Math.round(v));
+}
+function lhbNetHtml(v){
+  var c=v>0?'#ff5252':(v<0?'#00e676':'#9e9e9e');
+  return '<span style="color:'+c+'">'+(v>0?'+':'')+lhbMoney(v)+'</span>';
+}
+function lhbFetch(code,date,cb){
+  var url='https://applhb.longhuvip.com/w1/api/index.php?apiv=w31&c=Stock&a=GetNewOneStockInfo&Type=0&StockID='+encodeURIComponent(code)+(date?'&Time='+encodeURIComponent(date):'');
+  if(typeof fetch!=='function'){ cb(null,new Error('fetch unavailable')); return; }
+  /* 超时保护：网络挂起时不再永久停留在"正在加载" */
+  var done=false;
+  var timer=setTimeout(function(){ if(done) return; done=true; cb(null,new Error('timeout')); }, 12000);
+  function finish(d,e){ if(done) return; done=true; clearTimeout(timer); cb(d,e); }
+  fetch(url,{cache:'no-store'}).then(function(r){ return r.json(); })
+    .then(function(d){ finish(d,null); }).catch(function(e){ finish(null,e); });
+}
+function seatTags(seat){
+  var h=getYYZTags(seat.Name);
+  var yz=seat.YouZiIcon;
+  if(yz==1) h+='<span class="yzy-tag yzy-c2">一线游资</span>';
+  else if(yz==2) h+='<span class="yzy-tag yzy-c2">顶级游资</span>';
+  else if(yz==3) h+='<span class="yzy-tag yzy-c2">知名游资</span>';
+  var gi=seat.GroupIcon&&seat.GroupIcon[0];
+  if(gi) h+='<span class="yzy-tag yzy-c3">'+gi+'</span>';
+  if(seat.AssocIcon==1) h+='<span class="yzy-tag tag-assoc">关联</span>';
+  return h;
+}
+function lhbTable(list){
+  var h='<table class="ltb"><colgroup><col class="cRank"><col class="cName">'
+      +'<col class="cBuy"><col class="cSell"><col class="cNet"></colgroup>'
+      +'<thead><tr><th>序号</th><th>营业部名称</th><th>买入</th><th>卖出</th><th>净额</th></tr></thead><tbody>';
+  var netSum=0;
+  var arr=list||[];
+  for(var i=0;i<arr.length;i++){
+    var a=arr[i], buy=parseFloat(a.Buy)||0, sell=parseFloat(a.Sell)||0, net=buy-sell;
+    netSum+=net;
+    var nc=net>0?'buy':(net<0?'sell':'');
+    var tags=seatTags(a);
+    var nm=escHtml(a.Name||'');
+    var nameCell='<span>'+nm+'</span>'+(tags?'<span class="name-tags">'+tags+'</span>':'');
+    h+='<tr><td class="rank">'+(a.PX||(i+1))+'</td><td class="name">'+nameCell+'</td>'
+      +'<td class="buy">'+(buy?lhbMoney(buy):'0')+'</td><td class="sell">'+(sell?lhbMoney(sell):'0')+'</td>'
+      +'<td class="net '+nc+'">'+lhbNetHtml(net)+'</td></tr>';
+  }
+  h+='<tr class="sum"><td>合计</td><td class="name">净额合计</td><td></td><td></td><td>'+lhbNetHtml(netSum)+'</td></tr></tbody></table>';
+  return h;
+}
+function escHtml(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];}); }
+var LHB_DATES=[], LHB_CODE='';
+function renderLhb(d,code,date){
+  var body=document.getElementById('lhbBody');
+  if(!d||!d.List||!d.List.length){ body.innerHTML='<div class="empty">'+escHtml(code)+' 暂无龙虎榜上榜数据</div>'; return; }
+  LHB_DATES=d.OnTimeList||[];
+  var cur=date||d.Time||'';
+  var h='<div class="lhb-head"><span class="lhb-title" id="lhbTitle" title="点击推送到通达信">'+escHtml(d.Name||code)+'</span>';
+  if(LHB_DATES.length){
+    h+='<select class="lhb-date" id="lhbDate">';
+    for(var i=0;i<LHB_DATES.length;i++) h+='<option value="'+LHB_DATES[i]+'"'+(LHB_DATES[i]===cur?' selected':'')+'>'+LHB_DATES[i]+'</option>';
+    h+='</select>';
+  }
+  h+='</div>';
+  h+='<div class="lhb-sum">净买入：<span class="v">'+lhbMoney(d.BuyIn)+'</span><span class="c">关联营业部数：'+(d.ToBusinessCount||0)+'</span></div>';
+  var list=d.List||[];
+  for(var j=0;j<list.length;j++){
+    var it=list[j], reasons=it.UpReason||[];
+    for(var k=0;k<reasons.length;k++) h+='<div class="lhb-reason">上榜理由：'+escHtml(reasons[k])+'</div>';
+    var bt=parseFloat(it.BuyTotal)||0, st=parseFloat(it.SellTotal)||0;
+    h+='<div class="lhb-totals">买入总计：<b class="b">'+lhbMoney(bt)+'</b>'
+      +'<span style="margin-left:16px;">卖出总计：<b class="s">'+lhbMoney(st)+'</b></span>'
+      +'<span style="margin-left:16px;">净额：'+lhbNetHtml(bt-st)+'</span></div>';
+    h+='<div class="sec buy">买入营业部</div>'+lhbTable(it.BuyList);
+    h+='<div class="sec sell">卖出营业部</div>'+lhbTable(it.SellList);
+  }
+  body.innerHTML=h;
+  var sel=document.getElementById('lhbDate');
+  if(sel) sel.onchange=function(){ loadLhb(LHB_CODE, this.value); };
+  /* 双向联动：点击龙虎榜标题股票名 → 推送该股到通达信 */
+  var lt=document.getElementById('lhbTitle');
+  if(lt) lt.onclick=function(){
+    if(validCode(LHB_CODE)) document.getElementById('codeInput').value=LHB_CODE;
+    linkTdx();
+  };
+}
+function loadLhb(code,date){
+  LHB_CODE=code;
+  var seq=++LHB_SEQ;   // 竞态防护：快速换股/切日期时，只渲染最新一次请求的结果
+  var body=document.getElementById('lhbBody');
+  body.innerHTML='<div class="empty">正在加载 '+escHtml(code)+' 的龙虎榜数据…</div>';
+  lhbFetch(code,date,function(d,e){
+    if(seq!==LHB_SEQ) return;   // 迟到或已被更请求的响应，直接丢弃
+    if(e){ body.innerHTML='<div class="empty">龙虎榜加载失败，请检查网络后重试</div>'; return; }
+    renderLhb(d,code,date);
+  });
+}
+
+/* ==================== 事件 ==================== */
+(function(){
+  var btns = document.querySelectorAll('.filters button');
+  for(var i=0;i<btns.length;i++){
+    (function(b){
+      b.onclick = function(){
+        for(var j=0;j<btns.length;j++) btns[j].classList.remove('on');
+        b.classList.add('on');
+        FILTER = b.getAttribute('data-f');
+        apply();
+      };
+    })(btns[i]);
+  }
+  document.getElementById('amtSel').onchange = function(){
+    AMT = this.value;
+    apply();
+  };
+  /* 大单统计手数阈值：只重绘统计表，不影响左栏明细 */
+  document.getElementById('statMinSel').onchange = function(){
+    STAT_MIN = parseInt(this.value,10) || 0;
+    renderStat();
+  };
+  document.getElementById('btnQuery').onclick = query;
+  document.getElementById('btnImport').onclick = openImport;
+    document.getElementById('btnClear').onclick = function(){
+    pauseRadarRefresh();
+    TITLE_MAIN_BUY = TITLE_MAIN_SELL = null;
+    ALL=[]; VIEW=[]; apply();
+    setTitle('股票','');
+    setSource('');
+    setStatus('已清空');
+  };
+  /* 数据来源显示开关 */
+  var btnSrc = document.getElementById('btnSrc');
+  btnSrc.classList.toggle('on', SRC_SHOW);
+  btnSrc.onclick = toggleSource;
+  document.getElementById('codeInput').addEventListener('keydown', function(e){
+    if(e.key==='Enter') query();
+  });
+
+  /* ---- 方向②：本页 → 通达信（推送） ---- */
+  document.getElementById('btnLink').onclick = linkTdx;
+  document.getElementById('titleLink').onclick = linkTdx;
+
+  /* ---- 三个视图按钮互斥切换（tab 语义）：任何时刻只显示一个视图的数据，绝不叠加 ----
+     默认=大单统计；点击某按钮→只显示该视图并变红，其余两个隐藏且按钮恢复灰底。
+     重复点击当前已激活的按钮：保持显示（radio 语义，避免出现三个都不显示的空白态）。 ---- */
+  (function(){
+    var btns = {
+      stat:  document.getElementById('btnStatToggle'),
+      chart: document.getElementById('btnChart'),
+      lhb:   document.getElementById('btnLhb')
+    };
+    var right = document.querySelector('.right');
+    var chart = document.getElementById('chartPanel');
+    var lhb   = document.getElementById('lhbPanel');
+    var active = 'stat';   // 与 HTML 初始状态一致：默认显示大单统计
+
+    function showView(name){
+      if(name === active) return;   // 已是当前视图，保持不变
+      active = name;
+      /* 互斥显隐：右栏统计 / 图表 / 龙虎榜，三者只留一个 */
+      right.classList.toggle('stat-collapsed', name !== 'stat');
+      chart.classList.toggle('open', name === 'chart');
+      lhb.classList.toggle('open',   name === 'lhb');
+      /* 按钮状态同步：只有激活项变红，其余恢复灰底 */
+      for(var k in btns){
+        if(!btns[k]) continue;
+        var on = (k === name);
+        btns[k].classList.toggle('on', on);
+        btns[k].setAttribute('aria-pressed', on ? 'true' : 'false');
+      }
+      /* 切到对应视图时用当前真实数据刷新 */
+      if(name === 'stat'){ renderStat(); }
+      else if(name === 'chart'){ renderChart(); renderDistNet(); renderFundRows(); }
+      else if(name === 'lhb'){
+        var code = (document.getElementById('codeInput').value.match(/(\d{6})/)||[])[1]
+                 || (validCode(STOCK) ? STOCK : '');
+        if(validCode(code)) loadLhb(code, '');
+        else document.getElementById('lhbBody').innerHTML='<div class="empty">请先输入 6 位股票代码</div>';
+      }
+    }
+
+    if(btns.stat)  btns.stat.onclick  = function(){ showView('stat'); };
+    if(btns.chart) btns.chart.onclick = function(){ showView('chart'); };
+    if(btns.lhb)   btns.lhb.onclick   = function(){ showView('lhb'); };
+  })();
+
+  /* 席位悬停浮层已取消：不再绑定 mouseover/mousemove/mouseout 浮层事件 */
+
+  /* ---- 分布标签切换：成交量分布(手数分档) / 成交额分布(万元分档)，按归档 setDist 逻辑 ---- */
+  document.getElementById('distVolume').onclick=function(){ setDist('volume'); };
+  document.getElementById('distAmount').onclick=function(){ setDist('amount'); };
+
+  /* ---- 方向①：通达信 → 本页（跟随）始终待命 ----
+     地址栏带码即自动跟随，无需手动开关；无码时保持手动查询 */
+  window.addEventListener('hashchange', watchTdxLink);
+  /* 兜底轮询：覆盖 token 替换不触发 hashchange；页面隐藏时跳过、间隔放宽，避免后台空转占资源 */
+  setInterval(function(){ if(!document.hidden) watchTdxLink(); }, 2000);
+  window.addEventListener('beforeunload', pauseRadarRefresh);
+
+  /* 打开时地址栏已带码（通达信内嵌浏览器打开本页）→ 自动跟随并加载该股 */
+  var initCode = tdxStockFromUrl();
+  if(initCode){
+    LINK_ON = true;
+    _seenUrlCode = initCode;
+    document.getElementById('codeInput').value = initCode;
+    switchStock(initCode, '通达信联动');
+  }else{
+    /* 手动打开：地址栏以后若被写入 token，也能自动进入跟随 */
+    LINK_ON = true;
+    _seenUrlCode = null;
+  }
+})();
+</script>
+</body>
+</html>

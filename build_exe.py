@@ -1,5 +1,6 @@
 """使用构建环境打包单文件 EXE；最终用户不需要 Python。"""
 import argparse
+from app_paths import bundled_formula_paths
 import hashlib
 import importlib.metadata
 import json
@@ -80,7 +81,7 @@ apply_cpu_affinity()
                 "icon_sha256": hashlib.sha256((root / "resources" / "app.ico").read_bytes()).hexdigest(),
                 "radar_sha256": hashlib.sha256((root / "resources" / "大单雷达功能加强整合版.html").read_bytes()).hexdigest(),
                 "formulas": {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-                             for path in (root / "resources" / "formulas").glob("*.txt")}}
+                             for path in bundled_formula_paths()}}
     if args.cpu_affinity is not None:
         manifest["cpu_affinity"] = f"{args.cpu_affinity:#x}"
     (release / "build-manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")

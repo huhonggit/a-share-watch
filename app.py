@@ -30,7 +30,7 @@ from bordered_table import BorderedTreeview
 from radar import RadarLauncher
 from stock_search import StockSearch
 from app_paths import DATA_DIR, prepare_data_directory, default_daily_formula_paths, default_formula_paths, persistent_icon_path, resource_path
-from daily import DAILY_SIGNALS, GOLDEN_AMOUNT_SIGNALS, GOLDEN_EXTRA_SIGNALS, ZXNH_PERIOD, DailyAlertGate, DailyFormula, DailyProvider, daily_is_fresh
+from daily import DAILY_SIGNALS, GOLDEN_AMOUNT_SIGNALS, GOLDEN_EXTRA_SIGNALS, RETIRED_DAILY_SIGNALS, ZXNH_PERIOD, DailyAlertGate, DailyFormula, DailyProvider, daily_is_fresh
 from history_store import HistoryStore
 from windows_shell import TaskbarIdentity, WindowsTray, fit_initial_window, normalize_window_size, show_alert_window
 
@@ -41,7 +41,7 @@ STOCK_COLUMNS = (
     ("status", "状态", 155), ("daily", "日线信号 / 数据日期", 230),
 )
 DEFAULTS = {
-    "settings_version": 11, "stocks": [], "signals": list(SIGNALS),
+    "settings_version": 13, "stocks": [], "signals": list(SIGNALS),
     "data_source": "public", "tdx_watchlist_root": "",
     "interval": 20, "cooldown": 180, "tolerance": 0.3, "duration": 12,
     "sound": True, "native": True, "speech": False,
@@ -117,6 +117,16 @@ def notification_change(event):
     return f"涨幅 {change:+.2f}%", "up" if change > 0 else "down"
 
 
+def popup_y(x, width, height, top, bottom, occupied):
+    """Return the lowest clear position, allowing room for the title bar and gap."""
+    gap = 42
+    y = bottom - height - 18
+    for ox, oy, ow, oh in sorted(occupied, key=lambda rect: rect[1], reverse=True):
+        if x < ox + ow and ox < x + width and y < oy + oh + gap and oy < y + height + gap:
+            y = oy - height - gap
+    return y if y >= top else None
+
+
 class App:
     def __init__(self, root, data_dir=DATA_DIR, formula_paths=None, daily_paths=None, *, auto_start=True):
         self.root, self.data_dir = root, Path(data_dir)
@@ -142,16 +152,18 @@ class App:
                 if "low_buy" not in self.config["signals"]:
                     self.config["signals"].append("low_buy")
             if config.get("settings_version", 1) < 8 and isinstance(self.config["signals"], list):
-                self.config["signals"].extend(key for key in ("batch_sell", "daily_escape") if key not in self.config["signals"])
-            if config.get("settings_version", 1) < 9 and isinstance(self.config["signals"], list):
-                self.config["signals"].extend(key for key in
-                    ("daily_ignition", "daily_unusual_entry", "daily_main_entry", "daily_large_funds")
-                    if key not in self.config["signals"])
+                if "batch_sell" not in self.config["signals"]:
+                    self.config["signals"].append("batch_sell")
             if config.get("settings_version", 1) < 10 and isinstance(self.config["signals"], list):
                 self.config["signals"].extend(key for key in BOARD_SIGNALS if key not in self.config["signals"])
             if config.get("settings_version", 1) < 11 and isinstance(self.config["signals"], list):
                 self.config["signals"].extend(key for key in GOLDEN_EXTRA_SIGNALS if key not in self.config["signals"])
-            self.config["settings_version"] = 11
+            if isinstance(self.config["signals"], list):
+                if config.get("settings_version", 1) == 11 and "golden_funds_entry" not in self.config["signals"]:
+                    self.config["signals"].append("golden_funds_entry")
+                self.config["signals"] = [key for key in self.config["signals"]
+                                          if key not in RETIRED_DAILY_SIGNALS]
+            self.config["settings_version"] = 13
             self.config["data_source"] = "public"
             legacy_tdx_root = self.config.pop("tdx_dir", "")
             if not self.config["tdx_watchlist_root"] and isinstance(legacy_tdx_root, str):
@@ -975,12 +987,7 @@ class App:
         generation, formula, tolerance = self.generation, self.formula, self.config["tolerance"]
         daily_formula = self.daily_formula
         need_daily_amount = bool(GOLDEN_AMOUNT_SIGNALS.intersection(self.config["signals"]) - daily_formula.unavailable.keys())
-        need_daily_average = "daily_escape" in self.config["signals"] and "daily_escape" not in daily_formula.unavailable
-        daily_options = {}
-        if need_daily_amount:
-            daily_options["include_amount"] = True
-        if need_daily_average:
-            daily_options["include_average"] = True
+        daily_options = {"include_amount": True} if need_daily_amount else {}
         check_daily = bool(set(self.config["signals"]) & DAILY_SIGNALS.keys())
         if not check_daily:
             for code in codes:
@@ -1175,9 +1182,6 @@ class App:
                            f"区间 {context['stage_low']:.3f}–{context['stage_high']:.3f}，"
                            f"拟合下轨 {context['lower']:.3f}")
                 event.update(context)
-            if event["signal"] == "daily_escape" and "current_average" in context:
-                detail += f"；当日真实均价 {context['current_average']:.4f}（{datetime_display(context['average_time'])}）"
-                event.update(context)
             previous = snapshot.bars[-2].close if len(snapshot.bars) >= 2 else math.nan
             event.update(detail=detail, formula=self.daily_formula.digest, source=snapshot.source,
                          source_detail=snapshot.source_detail, change_percent=signal_change(event["price"], previous))
@@ -1354,12 +1358,6 @@ class App:
             except OSError as error:
                 self.log("系统通知", "", "", str(error))
 
-        # 单个卡片展示多股票批次；保留最多三个卡片，不无限堆积弹窗。
-        if len(self.popups) >= 3:
-            old = self.popups.pop(0)
-            self.root.after_cancel(self.popup_timers.pop(old))
-            if old.winfo_exists():
-                old.destroy()
         popup = tk.Toplevel(self.root)
         popup.withdraw()
         popup.title("A 股盯盘信号")
@@ -1424,7 +1422,18 @@ class App:
                 left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
         width, height = min(width, right - left - 36), min(height, bottom - top - 36)
         x = left + 18 if self.config["popup_position"] == "左下角" else right - width - 18
-        y = max(top, bottom - height - 18 - len(self.popups) * 65)
+        # 根据仍在显示的窗口找空位。底部空出来后，新弹窗直接使用底部。
+        while True:
+            occupied = [(item.winfo_x(), item.winfo_y(), item.winfo_width(), item.winfo_height())
+                        for item in self.popups if item.winfo_viewable()]
+            y = popup_y(x, width, height, top, bottom, occupied)
+            if y is not None and len(self.popups) < 3:
+                break
+            old = self.popups.pop(0)
+            timer = self.popup_timers.pop(old, None)
+            if timer is not None:
+                self.root.after_cancel(timer)
+            old.destroy()
         popup.positionfrom("program")
         geometry = f"{width}x{height}+{x}+{y}"
         popup.geometry(geometry)

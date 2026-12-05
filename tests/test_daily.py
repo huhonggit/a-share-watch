@@ -35,40 +35,18 @@ class DailyFormulaTests(unittest.TestCase):
 
     def test_all_golden_bull_alerts_are_available(self):
         keys = {"golden_sell", "golden_batch_sell", "golden_batch_buy",
-                "golden_retail", "golden_main_entry", "golden_high_sell", "golden_short_attack"}
+                "golden_retail", "golden_main_entry", "golden_high_sell", "golden_short_attack",
+                "golden_funds_entry"}
         self.assertTrue(keys <= self.formula.formulas.keys())
         self.assertFalse(keys & self.formula.unavailable.keys())
+        from daily import DAILY_SIGNALS, RETIRED_DAILY_SIGNALS
+        self.assertEqual(set(DAILY_SIGNALS), keys | {"golden_bull", "low_buy", "batch_sell"})
+        self.assertFalse(RETIRED_DAILY_SIGNALS & self.formula.calculate(sample()).keys())
 
-    def test_breakthrough_drawings_map_to_daily_alerts(self):
-        from engine import drawing_arguments, read_text
-
-        _, path = default_daily_formula_paths()
-        text = read_text(path)
-        expected = {
-            "有大资金进场迹象，关注！": "daily_large_funds",
-            "逃": "daily_escape",
-            "进场": "daily_entry",
-            "★起爆点": "daily_ignition",
-            "★异动资金": "daily_unusual_entry",
-            "强势突破": "daily_main_entry",
-        }
-        drawings = {label.strip("'\"").strip(): condition
-                    for condition, _, label in drawing_arguments(text, "DRAWTEXT")}
-        self.assertEqual(drawings.keys(), expected.keys())
-        for label, condition in drawings.items():
-            key = expected[label]
-            self.assertNotIn(key, self.formula.unavailable)
-            self.assertEqual(self.formula.formulas[key][1], f"({condition})")
-        self.assertTrue(all(condition in drawings.values()
-                            for condition, _, _ in drawing_arguments(text, "DRAWICON")))
-
-    def test_actual_files_and_exact_target(self):
+    def test_bundled_golden_bull_triggers(self):
         snapshot = sample()
         values = self.formula.calculate(snapshot)
         self.assertEqual(values["golden_bull"][-1], 1)
-        self.assertEqual(values["daily_entry"][-1], 1)
-        # “进场”的绘图位置及含“进场”两字的其他文案依赖不参与计算。
-        self.assertEqual(self.formula.formulas["daily_entry"][1], "(进场)")
 
     def test_bull_requires_true_daily_high_near_close(self):
         snapshot = sample()
@@ -85,37 +63,16 @@ class DailyFormulaTests(unittest.TestCase):
         actual = self.formula.calculate(snapshot)["golden_bull"]
         self.assertEqual([i for i, value in enumerate(actual) if value], [1, 47])
 
-    def test_entry_matches_independent_ema_crossover(self):
-        snapshot = sample([10, 9, 8, 8, 9, 10, 9, 8, 7, 10])
-        fast = slow = snapshot.bars[0].close
-        expected = [0]
-        for bar in snapshot.bars[1:]:
-            previous_fast, previous_slow = fast, slow
-            typical = (bar.close + bar.high + bar.low) / 3
-            fast += 2 / 7 * (typical - fast)
-            slow += 2 / 6 * (fast - slow)
-            expected.append(float(previous_fast <= previous_slow and fast > slow))
-        self.assertEqual(self.formula.calculate(snapshot)["daily_entry"], expected)
-
-    def test_files_have_separate_namespaces_and_only_load_dependencies(self):
-        with tempfile.TemporaryDirectory() as directory:
-            golden, entry = Path(directory) / "金牛.txt", Path(directory) / "突破.txt"
-            golden.write_text("X:=C>10; 无关:=不支持的函数(C); DRAWTEXT(X,0,'金牛暴起');", encoding="utf-8")
-            entry.write_text("X:=C<10; DRAWTEXT(不支持的函数(C),0,'大资金进场'); DRAWTEXT(X,0,'进场');", encoding="utf-8")
-            values = DailyFormula(golden, entry).calculate(sample())
-            self.assertEqual(values["golden_bull"][-1], 1)
-            self.assertEqual(values["daily_entry"][-1], 0)
-
     def test_low_buy_uses_original_condition_real_amount_and_defined_zxnh(self):
         with tempfile.TemporaryDirectory() as directory:
             golden = Path(directory) / "金牛副.txt"
-            original, entry = default_daily_formula_paths()
+            original, = default_daily_formula_paths()
             snapshot = sample([10] * 60 + [8.5])
             for bar in snapshot.bars:
                 bar.high, bar.low, bar.amount = 12, 8, 100000
             for definition, expected in (("ZXNH:=1;", 1), ("ZXNH:=0;", 0)):
                 golden.write_text(original.read_text(encoding="utf-8") + definition, encoding="utf-8")
-                formula = DailyFormula(golden, entry)
+                formula = DailyFormula(golden)
                 self.assertFalse(formula.uses_zxnh_approximation, "文件自带定义时不得覆盖")
                 values = formula.calculate(snapshot)
                 self.assertNotIn("low_buy", values.errors)
@@ -127,7 +84,7 @@ class DailyFormulaTests(unittest.TestCase):
                     self.assertEqual(gate.process(snapshot, values, ["low_buy"], NOW), [])
             golden.write_text(original.read_text(encoding="utf-8") + "ZXNH:=1;", encoding="utf-8")
             snapshot.bars[10].amount = float("nan")
-            values = DailyFormula(golden, entry).calculate(snapshot)
+            values = DailyFormula(golden).calculate(snapshot)
             self.assertIn("AMOUNT", values.errors["low_buy"])
             self.assertEqual(DailyAlertGate({}).process(snapshot, values, ["low_buy"], NOW), [])
 
@@ -137,7 +94,6 @@ class DailyFormulaTests(unittest.TestCase):
         self.assertNotIn("low_buy", self.formula.unavailable)
         self.assertIn("AMOUNT", values.errors["low_buy"])
         self.assertEqual(values["golden_bull"][-1], 1)
-        self.assertEqual(values["daily_entry"][-1], 1)
         self.assertEqual(DailyAlertGate({}).process(sample(), values, ["low_buy"], NOW), [])
 
     def test_approximation_enables_original_low_buy_and_records_context(self):
@@ -195,40 +151,6 @@ class DailyFormulaTests(unittest.TestCase):
             flags.append(bool(flag))
             expected.append(float(flag and sum(flags[max(0, i - 24):i + 1]) == 1))
         self.assertEqual(values, expected)
-
-    def test_escape_matches_original_independent_ema_filters_and_current_average(self):
-        self.assertEqual(self.formula.formulas["daily_escape"][1], "(GRFT_R7)")
-        prices = [10] * 100 + [10 + i * 0.2 for i in range(1, 31)] + [16 - i * 0.15 for i in range(1, 26)]
-        snapshot = sample(prices)
-        snapshot.current_average = 15.7
-        def ema(values, period):
-            result = [values[0]]
-            for value in values[1:]:
-                result.append((2 * value + (period - 1) * result[-1]) / (period + 1))
-            return result
-        twice = ema(ema(prices, 13), 13)
-        slope = [0] + [(twice[i] / twice[i - 1] - 1) * 1000 for i in range(1, len(prices))]
-        difference = [(a - b) * 50 for a, b in zip(ema(prices, 8), ema(prices, 21))]
-        smoothed = ema(difference, 3)
-        expected, until_first, until_second = [0], -1, -1
-        for i in range(1, len(prices)):
-            crossed = smoothed[i - 1] <= difference[i - 1] and smoothed[i] > difference[i]
-            first = prices[i] / snapshot.current_average > 1.005 and slope[i] < slope[i - 1] and slope[i] > 0.5 and crossed
-            second = slope[i] > 0 and crossed and difference[i] > 1.618
-            first, second = first and i > until_first, second and i > until_second
-            if first: until_first = i + 13
-            if second: until_second = i + 13
-            expected.append(float(first and second))
-        values = self.formula.calculate(snapshot)
-        self.assertEqual(values["daily_escape"], expected)
-        self.assertEqual([i for i, value in enumerate(expected) if value], [130])
-        self.assertEqual(values.context["daily_escape"]["current_average"], 15.7)
-        snapshot.current_average = math.nan
-        missing = self.formula.calculate(snapshot)
-        self.assertIn("DYNAINFO(11)", missing.errors["daily_escape"])
-        self.assertTrue(all(math.isnan(value) for value in missing["daily_escape"]))
-        self.assertEqual(missing["batch_sell"], values["batch_sell"], "缺均价不能影响分批出货")
-
 
 class ZXNHApproximationTests(unittest.TestCase):
     def test_fitted_line_and_envelope_for_exact_linear_prices(self):
@@ -309,7 +231,6 @@ class DailyQuoteTests(unittest.TestCase):
             self.assertIn("测试均价失败", updated.average_error)
             values = DailyFormula(*default_daily_formula_paths()).calculate(updated)
             self.assertEqual(values["golden_bull"][-1], 1)
-            self.assertIn("daily_escape", values.errors)
         snapshot.bars[-1].amount = 100000
         snapshot.bars[-1].low, snapshot.bars[-1].high = 9, 11
         with patch("daily.fetch_daily_snapshot", return_value=snapshot), \
@@ -427,17 +348,17 @@ class DailyQuoteTests(unittest.TestCase):
 class DailyGateTests(unittest.TestCase):
     def test_enabled_once_daily_persistent_and_across_sources(self):
         state = {}
-        signals = {"golden_bull": [1] * 61, "daily_entry": [1] * 61}
+        signals = {"golden_bull": [1] * 61, "golden_funds_entry": [1] * 61}
         snapshot = sample()
         gate = DailyAlertGate(state)
         self.assertEqual([e["signal"] for e in gate.process(snapshot, signals, ["golden_bull"], NOW)], ["golden_bull"])
         self.assertEqual(gate.process(snapshot, signals, ["golden_bull"], NOW), [])
         snapshot.source = "tdx"
         restored = DailyAlertGate(copy.deepcopy(state))
-        self.assertEqual([e["signal"] for e in restored.process(snapshot, signals, list(signals), NOW)], ["daily_entry"])
+        self.assertEqual([e["signal"] for e in restored.process(snapshot, signals, list(signals), NOW)], ["golden_funds_entry"])
 
     def test_never_alerts_old_or_stale_or_suspended_or_after_hours(self):
-        signals = {"golden_bull": [1] * 61, "daily_entry": [1] * 61}
+        signals = {"golden_bull": [1] * 61, "golden_funds_entry": [1] * 61}
         for change in (lambda s: setattr(s.bars[-1], "date", "20261117"),
                        lambda s: setattr(s, "quote_time", "20261118093000"),
                        lambda s: setattr(s.bars[-1], "volume", 0)):
@@ -447,7 +368,7 @@ class DailyGateTests(unittest.TestCase):
         self.assertEqual(DailyAlertGate({}).process(sample(), signals, list(signals), NOW.replace(hour=18)), [])
 
     def test_only_last_daily_bar_counts(self):
-        signals = {"golden_bull": [1] * 60 + [0], "daily_entry": [0] * 61}
+        signals = {"golden_bull": [1] * 60 + [0], "golden_funds_entry": [0] * 61}
         self.assertEqual(DailyAlertGate({}).process(sample(), signals, list(signals), NOW), [])
 
 
