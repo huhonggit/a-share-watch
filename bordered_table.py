@@ -55,17 +55,21 @@ class BorderedTreeview(ttk.Treeview):
         if self._grid_ready and self._grid_timer is None:
             self._grid_timer = self.after_idle(self._draw_borders)
 
+    def visible_rows(self):
+        height = self.winfo_height()
+        row_height = int(ttk.Style(self).lookup(self.cget("style") or "Treeview", "rowheight") or 20)
+        # 半行步长能覆盖上下缘的部分可见行。
+        rows = dict.fromkeys(self.identify_row(y) for y in range(1, height, max(1, row_height // 2)))
+        rows[self.identify_row(height - 2)] = None
+        rows.pop("", None)
+        return rows
+
     def _draw_borders(self):
         self._grid_timer = None
         boxes = []
         width, height = self.winfo_width(), self.winfo_height()
         if self.winfo_ismapped() and width > 2 and height > 2:
-            row_height = int(ttk.Style(self).lookup(self.cget("style") or "Treeview", "rowheight") or 20)
-            # 仅查询可视区域，历史记录再多也不逐条计算边框。
-            rows = dict.fromkeys(self.identify_row(y) for y in range(1, height, max(1, row_height // 2)))
-            rows[self.identify_row(height - 2)] = None
-            rows.pop("", None)
-            visible = [(row, self.bbox(row)) for row in rows]
+            visible = [(row, self.bbox(row)) for row in self.visible_rows()]
             visible = [(row, box) for row, box in visible if box]
             if visible:
                 top = max(1, min(box[1] for _, box in visible))

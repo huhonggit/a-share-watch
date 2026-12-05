@@ -57,6 +57,7 @@ class RefreshTests(unittest.TestCase):
     def test_one_second_setting_and_elapsed_poll_delay(self):
         app = App.__new__(App)
         app.config = dict(DEFAULTS, interval=1)
+        app.imports = ()
         app.validate_config()
         app.config["interval"] = 0
         with self.assertRaisesRegex(ValueError, "interval"):

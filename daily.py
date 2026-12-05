@@ -366,8 +366,8 @@ class DailyAlertGate:
             return []
         state = self.state.setdefault(f"daily:{snapshot.code}:{snapshot.date}", {"minute": "", "last": {}})
         events = []
-        for key in DAILY_SIGNALS:
-            if key not in enabled or key in state["last"] or not truth(signals[key][-1]):
+        for key, values in signals.items():
+            if key not in enabled or key in state["last"] or not truth(values[-1]):
                 continue
             state["last"][key] = now.timestamp()
             events.append({"code": snapshot.code, "name": snapshot.name, "signal": key,

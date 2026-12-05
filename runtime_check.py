@@ -170,12 +170,12 @@ def run_self_test(report_path):
             app.setting_vars["interval"].set("1")
             require(app.read_settings() and app.config["interval"] == 1, "不支持一秒轮询")
             report["checks"]["one_second_interval"] = True
-            for checks in (app.signal_checks, app.history_filter_checks):
+            for checks in (app.history_filter_checks,):
                 require(all(int(check.grid_info()["row"]) == index // 6
                             and int(check.grid_info()["column"]) == index % 6
                             for index, check in enumerate(checks.values())), "信号勾选项不是每行六个")
             report["checks"]["six_columns_for_alerts_and_history_filters"] = True
-            require(len(app.tabs.tabs()) == 2 and app.tabs.select() == str(app.watch_tab)
+            require(len(app.tabs.tabs()) == 3 and app.tabs.tabs()[1] == str(app.signals_tab) and app.tabs.select() == str(app.watch_tab)
                     and app.stocks.winfo_ismapped() and not app.history.winfo_ismapped(), "默认页签不正确")
             require(int(app.stocks.cget("height")) == 12, "股票表默认高度未翻倍")
             old_height = app.stocks.winfo_height()
@@ -370,17 +370,11 @@ def run_self_test(report_path):
             daily_events = gate.process(daily_snapshot, daily_signals, original_enabled, check_time)
             require(len(daily_events) == 1 and not gate.process(daily_snapshot, daily_signals, original_enabled, check_time),
                     "日线信号或去重失败")
-            # Windows 恢复/重绘窗口可能晚于工作线程结果；检查前先完成页签映射。
-            app.tabs.select(app.watch_tab)
-            root.deiconify()
-            deadline = time.monotonic() + 2
-            while time.monotonic() < deadline:
-                root.update()
-                if all(app.signal_checks[key].winfo_ismapped() for key in ("golden_bull", "golden_funds_entry")):
-                    break
-                time.sleep(0.01)
-            require(app.signal_checks["golden_bull"].winfo_ismapped() and app.signal_checks["golden_funds_entry"].winfo_ismapped(),
-                    f"新增日线勾选项不可见：window={root.state()} tab={app.tabs.select()}")
+            app.tabs.select(app.signals_tab)
+            root.update()
+            require(app.signal_checks["golden_bull"].winfo_ismapped()
+                    and int(app.signal_checks["golden_funds_entry"].grid_info()["column"]) == 0,
+                    "信号表未显示")
             report["checks"]["daily_ohlc_signals_checkboxes_and_deduplication"] = True
             require("low_buy" in app.signal_checks and app.daily_formula.uses_zxnh_approximation
                     and "low_buy" not in app.daily_formula.unavailable

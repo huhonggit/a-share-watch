@@ -44,7 +44,7 @@ def smoke():
                 assert app.signal_checks[key].cget("text") == label
                 assert label in app.history_filter_checks
             assert not app.signal_vars["dealer"].get(), "升级不能改动原有信号的选择"
-            for widgets in (app.signal_checks, app.history_filter_checks):
+            for widgets in (app.history_filter_checks,):
                 slots = [widget.grid_info() for widget in widgets.values()]
                 assert max(int(slot["column"]) for slot in slots) == 5
                 assert all(sum(slot["row"] == row for slot in slots) <= 6 for row in {s["row"] for s in slots})

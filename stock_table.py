@@ -32,7 +32,7 @@ class StockTable(BorderedTreeview):
         self.bind("<Destroy>", self._destroy, add="+")
 
     def repaint_codes(self):
-        if self._paint_timer is None:
+        if self._paint_timer is None and self.winfo_ismapped():
             self._paint_timer = self.after_idle(self._paint_codes)
 
     def set_quote_color(self, row, current, previous):
@@ -53,6 +53,8 @@ class StockTable(BorderedTreeview):
 
     def _paint_codes(self):
         self._paint_timer = None
+        if not self.winfo_ismapped():
+            return
         rows = set(self.get_children())
         for row in set(self.code_labels) - rows:
             self.code_labels.pop(row).destroy()
@@ -66,20 +68,31 @@ class StockTable(BorderedTreeview):
             self._sparkline_cache.pop(row, None)
         for row in set(self.sparkline_data) - rows:
             self.sparkline_data.pop(row, None)
+        visible = self.visible_rows()
+        for row, label in self.code_labels.items():
+            if row not in visible:
+                label.place_forget()
+        for (row, _), label in self.quote_labels.items():
+            if row not in visible:
+                label.place_forget()
+        for row, canvas in self.sparkline_views.items():
+            if row not in visible:
+                canvas.place_forget()
         selected = set(self.selection())
         style = ttk.Style(self)
-        for row in rows:
+        has_sparkline = "sparkline" in self["columns"]
+        for row in visible:
             for column in ("code", "price", "change"):
                 color = "#000000" if column == "code" else self.quote_colors.get(row)
                 if row in selected:
                     color = ((style.lookup("Treeview", "foreground", ("selected",)) or "#ffffff")
                              if column == "code" else color)
                 self._paint_cell(row, column, color, selected, style)
-            if "sparkline" in self["columns"]:
+            if has_sparkline:
                 self._paint_sparkline(row, selected, style)
 
     def _paint_sparkline(self, row, selected, style):
-        box = self.bbox(row, "sparkline") if self.winfo_ismapped() else ()
+        box = self.bbox(row, "sparkline")
         canvas = self.sparkline_views.get(row)
         if (not box or box[0] + box[2] <= 2 or box[0] >= self.winfo_width() - 1
                 or box[1] >= self.winfo_height() - 1):
@@ -118,7 +131,7 @@ class StockTable(BorderedTreeview):
 
     def _paint_cell(self, row, column, color, selected, style):
         labels, key = (self.code_labels, row) if column == "code" else (self.quote_labels, (row, column))
-        box = self.bbox(row, column) if self.winfo_ismapped() else ()
+        box = self.bbox(row, column)
         label = labels.get(key)
         if (not color or not box or box[0] + box[2] <= 2 or box[0] >= self.winfo_width() - 1
                 or box[1] >= self.winfo_height() - 1):

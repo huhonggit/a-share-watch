@@ -15,10 +15,11 @@ from test_engine import sample
 
 
 def check_layout(root, app):
-    assert [app.tabs.tab(tab, "text") for tab in app.tabs.tabs()] == ["盯盘设置", "信号与运行记录"]
+    assert [app.tabs.tab(tab, "text") for tab in app.tabs.tabs()] == ["盯盘设置", "信号", "日志"]
+    assert app.tabs.cget("style") == "Card.TNotebook"
     assert app.tabs.select() == str(app.watch_tab)
     assert int(app.stocks.cget("height")) == 12
-    for checks in (app.signal_checks, app.history_filter_checks):
+    for checks in (app.history_filter_checks,):
         for index, check in enumerate(checks.values()):
             assert int(check.grid_info()["row"]) == index // 6
             assert int(check.grid_info()["column"]) == index % 6
@@ -56,7 +57,7 @@ def check_layout(root, app):
     # 窄窗口及新出现的记录类型仍固定六列，通过文字换行避免勾选框超出右侧。
     app.add_history_filter("新出现的较长信号类型，用于验证六列布局")
     root.geometry(f"940x{original_height}")
-    for page, checks in ((app.watch_tab, app.signal_checks), (app.records_tab, app.history_filter_checks)):
+    for page, checks in ((app.records_tab, app.history_filter_checks),):
         app.tabs.select(page)
         root.update()
         for index, check in enumerate(checks.values()):

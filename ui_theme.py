@@ -170,6 +170,7 @@ def apply_theme(root, stock_row_height):
     style.map("Accent.TButton", foreground=[("disabled", WHITE), ("!disabled", WHITE)])
     style.configure("Danger.TButton", background=DANGER, foreground=WHITE)
     style.map("Danger.TButton", foreground=[("disabled", WHITE), ("!disabled", WHITE)])
+    style.configure("Compact.Danger.TButton", padding=(8, 3), width=0)
     for name in ("TEntry", "TSpinbox", "TCombobox"):
         style.configure(name, fieldbackground=WHITE, foreground=REGULAR, insertcolor=TEXT,
                         bordercolor=BORDER, lightcolor=WHITE, darkcolor=WHITE, borderwidth=1,
@@ -185,12 +186,20 @@ def apply_theme(root, stock_row_height):
     style.configure("Treeview.Heading", background=BG, foreground=REGULAR,
                     font=(*FONT, "bold"), padding=5, relief="flat", bordercolor=LINE)
     style.map("Treeview.Heading", background=[("active", PRIMARY_LIGHT)], foreground=[("active", PRIMARY)])
-    style.configure("TNotebook", background=BG, borderwidth=0, tabmargins=(18, 8, 0, 0))
-    style.configure("TNotebook.Tab", padding=(16, 9), background=BG, foreground=REGULAR,
-                    bordercolor=LINE, lightcolor=BG, darkcolor=BG)
-    style.map("TNotebook.Tab", background=[("selected", WHITE), ("active", PRIMARY_LIGHT)],
-              foreground=[("selected", PRIMARY), ("active", PRIMARY)],
-              lightcolor=[("selected", WHITE)], darkcolor=[("selected", WHITE)])
+    # 每个标签使用独立边框，选中和悬停时也保持可见。
+    style.configure("Card.TNotebook", background=BG, borderwidth=1, bordercolor=BORDER,
+                    lightcolor=BORDER, darkcolor=BORDER, tabmargins=(0, 0, 0, 0))
+    image = tk.PhotoImage(master=root, width=3, height=3)
+    image.put(BORDER, to=(0, 0, 3, 3))
+    image.put(BG, (1, 1))
+    root._card_tab_image = image
+    style.element_create("Card.Notebook.tab", "image", image, border=1, sticky="nsew")
+    tab_layout = style.layout("TNotebook.Tab")
+    style.layout("Card.TNotebook.Tab", [("Card.Notebook.tab", tab_layout[0][1])])
+    style.configure("Card.TNotebook.Tab", foreground=MUTED)
+    # Clam 自带选中状态的内边距，显式统一两种状态。
+    style.map("Card.TNotebook.Tab", padding=[("selected", (20, 9)), ("!selected", (20, 9))],
+              foreground=[("selected", PRIMARY)])
     for name in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
         style.configure(name, background=BORDER, troughcolor=BG, bordercolor=BG,
                         arrowcolor=MUTED, lightcolor=BG, darkcolor=BG, gripcount=0, arrowsize=12)

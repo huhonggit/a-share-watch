@@ -35,20 +35,13 @@ def smoke():
         assert app.signal_checks["dealer"].cget("text") == "分时低吸"
         assert "庄" not in app.history_filter_vars and not app.history_filter_vars["分时低吸"].get()
         assert not app.history_filter_vars["强势突破（日线）"].get()
-        assert "主力进场（日线）" not in app.history_filter_checks
-        assert "daily_main_entry" not in app.daily_formula.unavailable
         assert "golden_bull" in app.config["signals"] and "golden_funds_entry" in app.config["signals"]
-        assert all(key in app.config["signals"] for key in ("batch_sell", "daily_escape"))
         assert app.signal_checks["batch_sell"].cget("text") == "分批出货（日线）"
-        assert app.signal_checks["daily_escape"].cget("text") == "逃（日线）"
-        for key, label in (("daily_ignition", "起爆点（日线）"), ("daily_unusual_entry", "异动进场（日线）"),
-                           ("daily_main_entry", "强势突破（日线）"), ("daily_large_funds", "有大资金进场迹象（日线）")):
-            assert key in app.config["signals"] and app.signal_checks[key].cget("text") == label
-            assert label in app.history_filter_vars
+        assert "daily_escape" not in app.signal_checks
         assert "dealer" not in app.config["signals"]
         assert app.config["stocks"][0]["code"] == "sz000628"
         assert "history_height" not in app.config
-        assert len(app.tabs.tabs()) == 2 and app.tabs.select() == str(app.watch_tab)
+        assert len(app.tabs.tabs()) == 3 and app.tabs.select() == str(app.watch_tab)
         assert app.stocks.winfo_ismapped() and not app.history.winfo_ismapped()
         # 默认由六行翻倍为十二行，拖动实际事件改变高度并保存。
         assert int(app.stocks.cget("height")) == 12
@@ -73,7 +66,9 @@ def smoke():
         assert app.notifier.icon_handle, "应用通知图标加载失败"
         app.setting_vars["interval"].set("1")
         assert app.read_settings() and app.config["interval"] == 1
-        for check in [*app.signal_checks.values(), app.sound_check, app.native_check]:
+        app.tabs.select(app.signals_tab)
+        root.update()
+        for check in app.signal_checks.values():
             assert check.cget("indicatoron") == 0 and check.cget("image") and check.cget("selectimage")
             assert check.winfo_ismapped()
         # 按钮 invoke 模拟真实点击，检查立即落盘及音效、通知独立开关。
