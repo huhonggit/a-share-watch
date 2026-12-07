@@ -171,6 +171,7 @@ def apply_theme(root, stock_row_height):
     style.configure("Danger.TButton", background=DANGER, foreground=WHITE)
     style.map("Danger.TButton", foreground=[("disabled", WHITE), ("!disabled", WHITE)])
     style.configure("Compact.Danger.TButton", padding=(8, 3), width=0)
+    style.configure("Compact.Accent.TButton", padding=(8, 3), width=0)
     for name in ("TEntry", "TSpinbox", "TCombobox"):
         style.configure(name, fieldbackground=WHITE, foreground=REGULAR, insertcolor=TEXT,
                         bordercolor=BORDER, lightcolor=WHITE, darkcolor=WHITE, borderwidth=1,

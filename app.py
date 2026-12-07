@@ -17,11 +17,11 @@ import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
-from tkinter import filedialog, ttk
+from tkinter import filedialog, simpledialog, ttk
 from ui_theme import (BG, WHITE, PRIMARY, TEXT, REGULAR, MUTED, LINE,
                       SUCCESS, WARNING, DANGER, ElementCheckbutton, apply_theme, dialogs as messagebox)
 
-from engine import (AlertGate, BOARD_SIGNALS, Formula, SIGNALS, atomic_json, canonical_signal_label, china_now,
+from engine import (AlertGate, BOARD_SIGNALS, BUILTIN_DEFAULT_SIGNAL_ALIASES, BUILTIN_ORIGINAL_SIGNAL_NAMES, Formula, SIGNALS, atomic_json, canonical_signal_label, china_now,
                     fetch_snapshot, is_fresh, normalize_code, truth)
 from tdx_watchlist import WATCHLIST, detect_watchlist_root, read_watchlist
 from imported_formula import ImportedFormula, compile_imports
@@ -35,6 +35,7 @@ from app_paths import DATA_DIR, prepare_data_directory, default_daily_formula_pa
 from daily import DAILY_SIGNALS, GOLDEN_AMOUNT_SIGNALS, GOLDEN_EXTRA_SIGNALS, RETIRED_DAILY_SIGNALS, ZXNH_PERIOD, DailyAlertGate, DailyFormula, DailyProvider, daily_is_fresh
 from history_store import HistoryStore
 from windows_shell import TaskbarIdentity, WindowsTray, fit_initial_window, normalize_window_size, show_alert_window
+from windows_shell import set_startup_enabled, startup_enabled
 
 STOCK_COLUMNS = (
     ("code", "代码", 85), ("name", "股票 / 备注", 110), ("sparkline", "分时简图", 220), ("enabled", "监控", 100),
@@ -43,7 +44,7 @@ STOCK_COLUMNS = (
     ("status", "状态", 155), ("daily", "日线信号 / 数据日期", 230),
 )
 DEFAULTS = {
-    "settings_version": 13, "stocks": [], "signals": list(SIGNALS), "imported_formulas": [],
+    "settings_version": 14, "stocks": [], "signals": list(SIGNALS), "imported_formulas": [], "signal_aliases": BUILTIN_DEFAULT_SIGNAL_ALIASES,
     "data_source": "public", "tdx_watchlist_root": "",
     "interval": 20, "cooldown": 180, "tolerance": 0.3, "duration": 12,
     "sound": True, "native": True, "speech": False,
@@ -165,7 +166,7 @@ class App:
                     self.config["signals"].append("golden_funds_entry")
                 self.config["signals"] = [key for key in self.config["signals"]
                                           if key not in RETIRED_DAILY_SIGNALS]
-            self.config["settings_version"] = 13
+            self.config["settings_version"] = 14
             self.config["data_source"] = "public"
             legacy_tdx_root = self.config.pop("tdx_dir", "")
             if not self.config["tdx_watchlist_root"] and isinstance(legacy_tdx_root, str):
@@ -177,6 +178,11 @@ class App:
             self.config.pop("history_height", None)
             self.config["stock_column_widths"] = normalize_stock_widths(self.config.get("stock_column_widths"))
             self.config["window_size"] = normalize_window_size(self.config.get("window_size"))
+            aliases = self.config["signal_aliases"]
+            self.config["signal_aliases"] = {key: value.strip() for key, value in aliases.items()
+                                             if isinstance(value, str) and value.strip()} if isinstance(aliases, dict) else {}
+            if config.get("settings_version", 1) < 14:
+                self.config["signal_aliases"] = {**BUILTIN_DEFAULT_SIGNAL_ALIASES, **self.config["signal_aliases"]}
             self.imports = compile_imports(self.config["imported_formulas"])
             self.validate_config()
             self.config["history_hidden_types"] = list(dict.fromkeys(map(canonical_signal_label, self.config["history_hidden_types"])))
@@ -438,6 +444,14 @@ class App:
                                 state="readonly", values=("右下角", "左下角"))
         position.pack(side="left")
         position.bind("<<ComboboxSelected>>", self.apply_popup_position)
+        self.startup_var = tk.BooleanVar(value=False)
+        if os.name == "nt":
+            try:
+                self.startup_var.set(startup_enabled())
+            except OSError as error:
+                self.startup_errors.append(f"读取开机启动设置失败：{error}")
+            self.checkbox(settings, "开机自动启动", self.startup_var, self.apply_startup_setting).pack(
+                anchor="w", pady=(5, 0))
         ttk.Label(settings, text="按已完成分钟计算；首次启动不补弹历史。‘压’表示进入阻力附近，默认距离 ≤ 0.3%。",
                   foreground=MUTED).pack(anchor="w", pady=(5, 0))
         ttk.Label(settings, text="日线：按当日不复权 K 线预警，每股每信号每天一次；盘中未收盘，信号可能变化。旧日线不弹窗。",
@@ -609,6 +623,35 @@ class App:
         return {**SIGNALS, **{key: f"{label}（{formula.name}）"
                               for formula in self.imports for key, label in formula.labels.items()}}
 
+    def display_signal(self, label, event=None):
+        aliases = self.config["signal_aliases"]
+        key = event.get("signal") if event else next(
+            (key for key, original in self.signal_labels().items() if original == label), None)
+        return aliases.get(key, BUILTIN_ORIGINAL_SIGNAL_NAMES.get(key, label))
+
+    def edit_signal_alias(self, key):
+        aliases = self.config["signal_aliases"]
+        value = simpledialog.askstring("信号别名", "输入别名，留空恢复原名。",
+                                       initialvalue=aliases.get(key, ""), parent=self.root)
+        if value is None:
+            return
+        updated = {**aliases}
+        if value.strip():
+            updated[key] = value.strip()
+        else:
+            updated.pop(key, None)
+        self.config["signal_aliases"] = updated
+        if not self.persist():
+            self.config["signal_aliases"] = aliases
+            return
+        self.refresh_signal_table()
+        for label, check in self.history_filter_checks.items():
+            check.configure(text=self.display_signal(label))
+        self.apply_history_stock_filter()
+
+    def imported_signal_source(self, key):
+        return next(formula.name for formula in self.imports if key in formula.labels)
+
     def build_signal_table(self):
         toolbar = ttk.Frame(self.signals_tab, padding=(12, 8))
         toolbar.pack(fill="x")
@@ -641,10 +684,12 @@ class App:
         for child in table.winfo_children():
             child.destroy()
         self.signal_vars, self.signal_checks = {}, {}
-        for column, heading in enumerate(("信号（勾选启用）", "来源 TXT", "周期", "操作")):
+        for column, heading in enumerate(("信号", "别名", "周期", "来源 TXT", "操作")):
             ttk.Label(table, text=heading).grid(row=0, column=column, sticky="w", padx=10, pady=6)
-        for column in (0, 1):
+        for column in (0, 1, 3):
             table.columnconfigure(column, weight=1)
+        source_names = {"accumulate": "●吸筹", "dealer": "●庄", "institution": "●机构",
+                        "moneybag": "钱袋子", "golden_main_entry": "主力进场★", "golden_high_sell": "高卖Q"}
         imported = {key: (formula, label) for formula in self.imports for key, label in formula.labels.items()}
         for row, (key, label) in enumerate(self.signal_labels().items(), 1):
             period, source = "分时", self.formula_paths[0].name
@@ -659,17 +704,40 @@ class App:
                 period, source = ("日线" if formula.period == "daily" else "分时"), formula.name
             variable = tk.BooleanVar(value=key in self.config["signals"])
             self.signal_vars[key] = variable
-            check = self.checkbox(table, label, variable)
+            original = source_names.get(key, BUILTIN_ORIGINAL_SIGNAL_NAMES.get(key, label))
+            if key in DAILY_SIGNALS:
+                original = original.removesuffix("（日线）")
+            check = self.checkbox(table, original, variable)
             check.grid(row=row, column=0, sticky="w", padx=10, pady=3)
             self.signal_checks[key] = check
-            ttk.Label(table, text=source).grid(row=row, column=1, sticky="w", padx=10)
-            ttk.Label(table, text=period).grid(row=row, column=2, sticky="w", padx=10)
+            fields = []
+            for column, value in enumerate((self.config["signal_aliases"].get(key, "—"), period, source), 1):
+                field = ttk.Label(table, text=value)
+                field.grid(row=row, column=column, sticky="w", padx=10)
+                fields.append(field)
+            actions = ttk.Frame(table)
+            actions.grid(row=row, column=4, sticky="w", padx=10)
+            ttk.Button(actions, text="编辑别名", style="Compact.Accent.TButton", width=7,
+                       command=lambda key=key: self.edit_signal_alias(key)).pack(side="left")
             if key in imported:
-                ttk.Button(table, text="删除", style="Compact.Danger.TButton",
-                           command=lambda key=key: self.delete_imported_signal(key)).grid(
-                    row=row, column=3, sticky="w", padx=10)
+                ttk.Button(actions, text="删除", style="Compact.Danger.TButton", width=7,
+                           command=lambda key=key: self.delete_imported_signal(key)).pack(side="left", padx=(6, 0))
             else:
-                ttk.Label(table, text="内置").grid(row=row, column=3, sticky="w", padx=10)
+                kind = ttk.Label(actions, text="内置")
+                kind.pack(side="left", padx=(6, 0))
+                fields.append(kind)
+
+            def update_row_color(*_, variable=variable, fields=tuple(fields)):
+                color = PRIMARY if variable.get() else REGULAR
+                for field in fields:
+                    field.configure(foreground=color)
+
+            trace = variable.trace_add("write", update_row_color)
+            check.bind("<Destroy>", lambda _, variable=variable, trace=trace:
+                       variable.trace_remove("write", trace), add="+")
+            update_row_color()
+            for child in actions.winfo_children():
+                child.bind("<MouseWheel>", self.scroll_signal_rows)
         for child in table.winfo_children():
             child.bind("<MouseWheel>", self.scroll_signal_rows)
         self.sync_select_all(self.signal_all_var, self.signal_vars)
@@ -741,6 +809,16 @@ class App:
         self.config["speech"] = self.speech_var.get()
         if self.persist():
             self.status_var.set("信号及提醒方式的勾选设置已保存并生效。")
+
+    def apply_startup_setting(self):
+        enabled = self.startup_var.get()
+        try:
+            set_startup_enabled(enabled)
+        except OSError as error:
+            self.startup_var.set(not enabled)
+            messagebox.showerror("开机启动设置失败", str(error), parent=self.root)
+            return
+        self.status_var.set("已开启开机自动启动。" if enabled else "已关闭开机自动启动。")
 
     def apply_speech_settings(self, _event):
         self.config.update(speech_volume=int(self.speech_volume_var.get().removesuffix("%")),
@@ -1274,7 +1352,7 @@ class App:
                         event["change_percent"] = signal_change(event["price"], snapshot.previous)
                         event["detail"] = detail
                         if event["signal"].startswith("import:"):
-                            detail += f"；公式文件：{self.signal_labels()[event['signal']]}"
+                            detail += f"；公式文件：{self.imported_signal_source(event['signal'])}"
                             event["detail"] = detail
                         event["formula"] = (event["signal"].split(":")[1] if event["signal"].startswith("import:")
                                             else self.formula.digest)
@@ -1349,7 +1427,7 @@ class App:
                 event.update(context)
             previous = snapshot.bars[-2].close if len(snapshot.bars) >= 2 else math.nan
             if event["signal"].startswith("import:"):
-                detail += f"；公式文件：{labels[event['signal']]}"
+                detail += f"；公式文件：{self.imported_signal_source(event['signal'])}"
             event.update(detail=detail, formula=(event["signal"].split(":")[1] if event["signal"].startswith("import:")
                                                  else self.daily_formula.digest), source=snapshot.source,
                          source_detail=snapshot.source_detail, change_percent=signal_change(event["price"], previous))
@@ -1361,7 +1439,7 @@ class App:
             return
         index = len(self.history_filter_vars)
         variable = tk.BooleanVar(value=label not in self.config["history_hidden_types"])
-        check = self.checkbox(self.history_filter_choices, label, variable, self.apply_history_filter)
+        check = self.checkbox(self.history_filter_choices, self.display_signal(label), variable, self.apply_history_filter)
         check.configure(wraplength=max(24, self.history_filter_choices.winfo_width() // 6 - 40), justify="left")
         check.grid(row=index // 6, column=index % 6, sticky="w", padx=(0, 8), pady=2)
         self.history_filter_vars[label] = variable
@@ -1394,6 +1472,16 @@ class App:
         self.history_cursor, self.history_page_limit = None, 0
         self.load_more_history()
 
+    def history_detail(self, record):
+        detail = record["detail"]
+        event = record.get("event") or {}
+        key = event.get("signal", "")
+        label = record["signal"]
+        if key.startswith("import:") and self.display_signal(label, event) != label:
+            # 兼容旧版把“信号名（公式文件）”写入详情的记录。
+            return detail.replace(f"；公式文件：{label}", "")
+        return detail
+
     def render_record(self, record, index=0):
         self.add_history_filter(record["signal"])
         if not self.history_filter_vars[record["signal"]].get():
@@ -1405,7 +1493,7 @@ class App:
             return
         self.history.insert("", index, iid=identity, values=(
             record["time"][:19].replace("T", " "), f"{record['code']} {record['name']}".strip(),
-            record["signal"], record["detail"]))
+            self.display_signal(record["signal"], record.get("event")), self.history_detail(record)))
         self.history_times[identity] = record["stamp"]
 
     def load_more_history(self):
@@ -1455,7 +1543,7 @@ class App:
                     and self.history_store.matches_stock({"code": code, "name": name},
                                                          self.history_stock_query, self.history_stock_codes)):
                 self.history.insert("", 0, values=(china_now().strftime("%Y-%m-%d %H:%M:%S"),
-                    f"{code} {name}".strip(), signal or category, f"{detail}（日志保存失败：{error}）"))
+                    f"{code} {name}".strip(), self.display_signal(signal or category, event), f"{detail}（日志保存失败：{error}）"))
 
     def show_record(self, _=None):
         selected = self.history.selection()
@@ -1468,7 +1556,7 @@ class App:
             return
         self.notify([{"code": "sh600000", "name": "弹窗测试（模拟）", "signal": "moneybag",
                       "change_percent": 1.25,
-                      "detail": "这是分时买入的模拟提醒，用于验证弹窗、提示音和语音播报，不是真实股票信号。"}])
+                      "detail": "这是模拟提醒，用于验证弹窗、提示音和语音播报，不是真实股票信号。"}])
 
     def speak_signal(self, text):
         if self.closing or not self.config["speech"]:
@@ -1511,7 +1599,7 @@ class App:
             indicator_file = event.get("indicator", {}).get("indicator_file")
             if indicator_file:
                 detail = detail.replace(f"；指标：{indicator_file}", "", 1)
-            rows.append((name, self.signal_labels()[event["signal"]], change, tag, detail))
+            rows.append((name, self.display_signal(self.signal_labels()[event["signal"]], event), change, tag, detail))
         lines = [f"{name} · {signal}  {change}\n{detail}"
                  for name, signal, change, _, detail in rows]
         if self.config["speech"] and os.name == "nt":

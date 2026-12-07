@@ -54,12 +54,21 @@ BOARD_SIGNALS = {
     "board_buy": "B↑买入", "board_sell": "S↓卖出",
     "board_capture": "抓板", "board_ignition": "起爆（分时）", "board_full": "全仓",
 }
+BUILTIN_ORIGINAL_SIGNAL_NAMES = {
+    **BOARD_SIGNALS,
+    "board_accumulate": "←吸筹", "board_add": "加仓↑", "board_caution": "小心!",
+    "board_breakout": "★突破", "board_main_entry": "←主力进",
+    "board_ignition": "←起爆", "board_full": "←全仓",
+    "dealer": "庄", "moneybag": "钱袋子（银河分时）", "golden_bull": "金牛暴起（日线）",
+}
 # 统一来源后缀；旧显示名同时保留为别名，历史记录及筛选设置随之兼容。
 BOARD_SIGNAL_LABEL_ALIASES = {label: label.removesuffix("（抓板）") + "(抓板)"
                               for label in BOARD_SIGNALS.values()}
 BOARD_SIGNAL_LABEL_ALIASES["突破（分时）"] = "突破(抓板)"
 BOARD_SIGNALS = {key: BOARD_SIGNAL_LABEL_ALIASES[label] for key, label in BOARD_SIGNALS.items()}
 SIGNALS.update(BOARD_SIGNALS)
+BUILTIN_DEFAULT_SIGNAL_ALIASES = {key: SIGNALS[key] for key, original in BUILTIN_ORIGINAL_SIGNAL_NAMES.items()
+                                  if SIGNALS[key] != original}
 SIGNAL_LABEL_ALIASES = {"庄": "分时低吸", "钱袋子（银河分时）": "分时买入", "钱袋子(银河分时)": "分时买入",
                         "主力进场（日线）": "强势突破（日线）", "主力进场(日线)": "强势突破（日线）"}
 SIGNAL_LABEL_ALIASES.update(BOARD_SIGNAL_LABEL_ALIASES)

@@ -12,6 +12,47 @@ from pathlib import Path
 from app_paths import resource_path
 
 
+STARTUP_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_NAME = "AShareWatch"
+
+
+def launch_command():
+    command = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        command.append(str(Path(__file__).resolve().with_name("app.py")))
+    return command
+
+
+def startup_enabled():
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_KEY) as key:
+            winreg.QueryValueEx(key, STARTUP_NAME)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def set_startup_enabled(enabled):
+    import winreg
+
+    if enabled:
+        command = launch_command()
+        if not getattr(sys, "frozen", False):
+            windowed = Path(command[0]).with_name("pythonw.exe")
+            if windowed.is_file():
+                command[0] = str(windowed)
+        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, STARTUP_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, STARTUP_NAME, 0, winreg.REG_SZ, subprocess.list2cmdline(command))
+    else:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, STARTUP_KEY, 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, STARTUP_NAME)
+        except FileNotFoundError:
+            pass
+
+
 class TaskbarIdentity:
     """任务栏固定图标位置及本次启动路径，不把临时解压目录写进任务栏属性。"""
     def __init__(self, root, icon_path):
@@ -46,10 +87,8 @@ class TaskbarIdentity:
         signature = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, ctypes.POINTER(PROPERTYKEY), ctypes.POINTER(PROPVARIANT))
         self.get_value, self.set_value = signature(table[5]), signature(table[6])
         self.properties = {}
-        command = [sys.executable]
-        if not getattr(sys, "frozen", False):
-            command.append(str(Path(__file__).resolve().with_name("app.py")))
-        else:
+        command = launch_command()
+        if getattr(sys, "frozen", False):
             # 仅刷新本程序当前位置的 Shell 图标，不清理系统或其它程序的图标缓存。
             shell.SHChangeNotify.argtypes = [ctypes.c_long, w.UINT, w.LPCWSTR, w.LPCWSTR]
             shell.SHChangeNotify.restype = None

@@ -29,14 +29,14 @@ def smoke():
         assert app.formula is not None
         assert "moneybag" in app.config["signals"]
         assert app.daily_formula is not None
-        assert app.signal_checks["moneybag"].cget("text") == "分时买入"
+        assert app.signal_checks["moneybag"].cget("text") == "钱袋子"
         assert "分时买入" in app.history_filter_checks and "钱袋子（银河分时）" not in app.history_filter_checks
         assert not app.history_filter_vars["分时买入"].get(), "旧名称下取消勾选的记录类型应继续隐藏"
-        assert app.signal_checks["dealer"].cget("text") == "分时低吸"
+        assert app.signal_checks["dealer"].cget("text") == "●庄"
         assert "庄" not in app.history_filter_vars and not app.history_filter_vars["分时低吸"].get()
         assert not app.history_filter_vars["强势突破（日线）"].get()
         assert "golden_bull" in app.config["signals"] and "golden_funds_entry" in app.config["signals"]
-        assert app.signal_checks["batch_sell"].cget("text") == "分批出货（日线）"
+        assert app.signal_checks["batch_sell"].cget("text") == "分批出货"
         assert "daily_escape" not in app.signal_checks
         assert "dealer" not in app.config["signals"]
         assert app.config["stocks"][0]["code"] == "sz000628"

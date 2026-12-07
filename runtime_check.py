@@ -138,10 +138,10 @@ def run_self_test(report_path):
                 require(str(Path(sys.executable)) in identity.read(2), "任务栏启动路径未跟随当前 EXE 更新")
                 report["checks"]["embedded_executable_icon"] = True
             report["checks"]["stable_icon_cache_and_taskbar_identity"] = True
-            require(app.signal_checks["moneybag"].cget("text") == "分时买入"
+            require(app.signal_checks["moneybag"].cget("text") == "钱袋子"
                     and "分时买入" in app.history_filter_checks, "分时买入信号名称未更新")
             report["checks"]["renamed_intraday_buy_signal"] = True
-            require(app.signal_checks["dealer"].cget("text") == "分时低吸"
+            require(app.signal_checks["dealer"].cget("text") == "●庄"
                     and "分时低吸" in app.history_filter_checks and "庄" not in app.history_filter_checks,
                     "分时低吸信号名称未更新")
             report["checks"]["renamed_intraday_dip_signal"] = True

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import App, DEFAULTS
-from engine import BOARD_SIGNALS, CHINA, atomic_json
+from engine import BOARD_SIGNALS, BUILTIN_ORIGINAL_SIGNAL_NAMES, CHINA, atomic_json
 from smoke_sources import pump
 from test_board_formula import sample
 
@@ -33,7 +33,7 @@ def smoke():
         app = App(root, path, auto_start=False)
         try:
             root.update()
-            assert app.formula.board is not None and app.config["settings_version"] == 13
+            assert app.formula.board is not None and app.config["settings_version"] == 14
             assert set(app.config["signals"]) == {"moneybag", *BOARD_SIGNALS}
             assert "主力扫板" not in app.history_filter_vars
             assert not app.history_filter_vars["主力扫板(抓板)"].get()
@@ -41,7 +41,7 @@ def smoke():
             assert "突破（分时）(抓板)" not in app.history_filter_vars
             for key, label in BOARD_SIGNALS.items():
                 assert label.endswith("(抓板)")
-                assert app.signal_checks[key].cget("text") == label
+                assert app.signal_checks[key].cget("text") == BUILTIN_ORIGINAL_SIGNAL_NAMES[key]
                 assert label in app.history_filter_checks
             assert not app.signal_vars["dealer"].get(), "升级不能改动原有信号的选择"
             for widgets in (app.history_filter_checks,):
