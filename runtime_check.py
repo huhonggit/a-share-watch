@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from app_paths import bundled_formula_paths, resource_path
+from app_paths import board_formula_path, bundled_formula_paths, resource_path
 from engine import CHINA, atomic_json, china_now
 from daily import DailyAlertGate, DailyBar, DailySnapshot
 
@@ -21,6 +21,137 @@ from daily import DailyAlertGate, DailyBar, DailySnapshot
 def require(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def replay_signal_results(base, current, calc, daily, keys, now, digest):
+    import os
+    from signal_results import prepare_result
+
+    state, baselines = {}, set()
+    output = []
+    for period, snapshot in (("minute", base), ("minute", current), ("daily", daily),
+                             ("minute", current), ("daily", daily)):
+        values = calc if period == "minute" else {"golden_bull": [1.]}
+        source = "daily" if period == "daily" else snapshot.source
+        key = f"{source}:{snapshot.code}:{snapshot.date}"
+        prior = {key: state[key]} if key in state else {}
+        result = prepare_result(period, snapshot, values, keys, digest, (),
+                                (True, 0, prior, {key} & baselines, now))
+        state.update(result.state)
+        baselines.update(result.baselines)
+        output.append(("daily" if period == "daily" else "snapshot",
+                       snapshot.code if period == "daily" else snapshot, result))
+    return os.getpid(), output
+
+
+def check_popup_burst(app):
+    import os
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+    from tkinter import ttk
+    from engine import Snapshot
+
+    root = app.root
+    now = datetime(2026, 11, 18, 10, 1, 30, tzinfo=CHINA)
+    stamp = "20261118100130"
+    minute_signals = ("moneybag", "accumulate", "board_ignition")
+    keys = (*minute_signals, "golden_bull")
+    app.config.update(signals=list(keys), duration=3, speech=False, sound=False, native=False)
+    app.running = True
+    original_notify = app.notify
+    received = Counter()
+    errors, batches = [], []
+    peak = 0
+    delays = []
+
+    def heartbeat():
+        nonlocal scheduled, heartbeat_timer
+        now_tick = time.monotonic()
+        delays.append(max(0., now_tick - scheduled) * 1000)
+        scheduled = now_tick + .016
+        heartbeat_timer = root.after(16, heartbeat)
+
+    def pump(condition):
+        deadline = time.monotonic() + 15
+        while not condition():
+            require(time.monotonic() < deadline, f"等待并发弹窗超时，已处理 {sum(received.values())} 条")
+            root.update()
+            time.sleep(.005)
+
+    def record(events):
+        nonlocal peak
+        require(threading.current_thread() is threading.main_thread(), "后台线程操作了 Tk 弹窗")
+        original_notify(events)
+        received.update((event["code"], event["signal"]) for event in events)
+        batches.append(len(events))
+        peak = max(peak, len(app.popups))
+        require(0 < len(app.popups) <= 3 and set(app.popup_timers) == set(app.popups), "弹窗或定时器泄漏")
+
+    workers, waves = 12, 20
+    app.config["stocks"] = [{"code": f"sh{680000+i}", "name": f"并发自检{i}", "enabled": True}
+                            for i in range(workers * waves)]
+    app.refresh_stocks()
+    root.update()
+    barrier = threading.Barrier(workers, timeout=10)
+    generation = app.generation
+    digest = app.formula.digest
+
+    def publish(index):
+        code = f"sh{680000 + index}"
+        minutes = [f"09{m:02d}" for m in range(30, 60)] + ["1000"]
+        prices = [10 + .01 * (m % 7) for m in range(len(minutes))]
+        base = Snapshot(code, "并发自检", "20261118", "1000", prices, [100.] * 31, [10.] * 31,
+                        10., 11., 9., stamp, minutes, prices[-1])
+        current = replace(base, minute="1001", closes=prices + [10.], minutes=minutes + ["1001"],
+                          volumes=base.volumes + [100.], averages=base.averages + [10.])
+        calc = (dict.fromkeys(minute_signals, [0.] * 31 + [1.]), [9.] * 32, [11.] * 32)
+        daily = DailySnapshot(code, base.name, [DailyBar(base.date, 10., 11., 9., 10., 100.)],
+                              stamp, "public", "并发自检")
+        barrier.wait()
+        pid, updates = app.formula_workers.run(replay_signal_results, base, current, calc,
+                                              daily, keys, now, digest)
+        require(pid != os.getpid(), "行情信号在界面进程中计算")
+        for kind, item, result in updates:
+            app.messages.put((kind, generation, item, result))
+
+    with patch.object(app, "notify", side_effect=record), patch("engine.china_now", return_value=now), \
+         patch("daily.china_now", return_value=now), patch("app.china_now", return_value=now), \
+         patch.object(root, "report_callback_exception", side_effect=lambda *args: errors.append(str(args[1]))), \
+         ThreadPoolExecutor(max_workers=workers) as producers:
+        scheduled = time.monotonic() + .016
+        heartbeat_timer = root.after(16, heartbeat)
+        root.grab_set()
+        for wave in range(waves):
+            futures = [producers.submit(publish, wave * workers + i) for i in range(workers)]
+            tab = app.records_tab if wave % 4 == 2 else app.watch_tab
+            root.after(0, app.tabs.select, tab)
+            pump(lambda: all(f.done() for f in futures) and app.messages.empty() and not app.busy)
+            for future in futures:
+                future.result()
+            if wave == 0:
+                require(not batches and len(app.pending_popup_events) == workers * len(keys), "模态窗口未暂存全部信号")
+                root.grab_release()
+            pump(lambda: sum(received.values()) == (wave + 1) * workers * len(keys))
+            require(app.tabs.select() == str(tab), "并发行情期间页签切换未响应")
+            if wave % 4 == 1:
+                button = next(w for w in app.popups[-1].winfo_children() if isinstance(w, ttk.Button))
+                button.invoke()
+            if wave % 4 == 2:
+                popup = app.popups[-1]
+                root.tk.call(popup.protocol("WM_DELETE_WINDOW"))
+        root.after_cancel(heartbeat_timer)
+        pump(lambda: not app.popups)
+    expected = Counter((f"sh{680000+i}", key) for i in range(workers * waves) for key in keys)
+    stored = Counter((r["code"], r["event"]["signal"]) for r in app.history_store.load(limit=5000)
+                     if r["code"].startswith("sh68") and r.get("event"))
+    require(received == stored == expected, "并发信号重复、漏报或未落盘")
+    require(not errors and not app.popup_timers, f"弹窗回调错误或定时器未释放：{errors}")
+    return {"producers": workers, "waves": waves, "watchlist_stocks": workers * waves,
+            "signals": sum(received.values()),
+            "popup_batches": len(batches), "peak_windows": peak,
+            "ui_delay_p95_ms": round(sorted(delays)[int(.95 * (len(delays)-1))], 1),
+            "ui_delay_max_ms": round(max(delays), 1)}
 
 
 def check_embedded_icon(executable, icon_path):
@@ -109,9 +240,10 @@ def run_self_test(report_path):
             report["formula_digest"] = app.formula.digest
             require(all(path.is_file() for path in bundled_formula_paths()), "缺少内置公式")
             report["checks"]["bundled_formulas"] = True
-            require(app.formula_paths + app.daily_paths == bundled_formula_paths(), "应用使用了外部公式")
+            require(app.formula_paths + app.daily_paths + (board_formula_path(),) == bundled_formula_paths(),
+                    "应用公式资源不完整")
             report["formula_file_sha256"] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()
-                                              for path in app.formula_paths + app.daily_paths}
+                                              for path in bundled_formula_paths()}
             report["checks"]["bundled_formulas_only"] = True
             report["tcl_library"] = root.tk.eval("info library")
             require(app.config["data_source"] == "public" and "tdx_dir" not in app.config
@@ -238,12 +370,18 @@ def run_self_test(report_path):
             board_sample = replace(public_snapshot, closes=[10, 10.001, 10.002], volumes=[100, 200, 300],
                                    averages=[10, 10, 10], minutes=["0930", "0931", "0932"],
                                    minute="0932", opens=[10] * 3, highs=[10, 10.001, 10.002], lows=[10] * 3)
-            board_values = app.formula.calculate(board_sample, .3)[0]
+            require("board_ignition" not in app.signal_vars and app.formula.board is None, "抓板信号不应默认加载")
+            app.board_import_button.invoke()
+            from formula_workers import calculate_quote
+            board_values = calculate_quote(app.formula, "minute", board_sample, .3, app.imports,
+                                           frozenset(app.config["signals"]))[0]
             require(not board_values.errors and board_values["board_ignition"] == [0, 0, 1],
-                    "内置抓板起爆分时信号未正确计算")
+                    "导入的抓板起爆分时信号未正确计算")
             require("board_ignition" in app.signal_vars and "起爆（分时）(抓板)" in app.history_filter_vars,
                     "抓板起爆信号未接入提醒或记录筛选")
-            report["checks"]["bundled_board_intraday_signals"] = True
+            app.delete_imported_signal("board_full")
+            require("board_full" not in app.signal_vars and "board_ignition" in app.signal_vars, "抓板信号删除失败")
+            report["checks"]["optional_board_intraday_signals"] = True
             from baidu_market import BaiduMarket
             stamp = lambda minute: str(int(sample_time.replace(minute=minute, second=0).timestamp()))
             baidu_data = {"basicinfos": {"code": "000628", "exchange": "SZ", "name": "百度自检"},
@@ -322,6 +460,15 @@ def run_self_test(report_path):
                 app.stop()
                 require(not app.running and app.auto_start_timer is None, "停止后自动启动未取消")
             report["checks"]["automatic_monitoring_after_startup"] = True
+            # Exercise the bundled RPC server without contacting a market provider.
+            try:
+                app.market.get("sz000628", source="offline-self-test")
+            except ValueError as error:
+                require("仅支持公开" in str(error), "行情子进程没有返回请求错误")
+            else:
+                raise RuntimeError("行情子进程未拒绝无效数据源")
+            require(app.market.manager._process.is_alive(), "单次请求失败导致行情子进程退出")
+            report["checks"]["isolated_market_process"] = True
             minute_entered, daily_entered = threading.Event(), threading.Event()
             workers = []
 
@@ -339,8 +486,8 @@ def run_self_test(report_path):
                     for day in ("20200102", "20200103")], "20200103100100", "public", "自检日线", current_average=10)
 
             from concurrent.futures import ThreadPoolExecutor
-            with patch("app.fetch_snapshot", side_effect=minute_provider), \
-                 patch.object(app.daily_provider, "get", side_effect=daily_provider), \
+            with patch.object(app.market, "minute", side_effect=minute_provider), \
+                 patch.object(app.market, "get", side_effect=daily_provider), \
                  patch("app.os.cpu_count", return_value=32), patch("app.ThreadPoolExecutor", wraps=ThreadPoolExecutor) as pools:
                 app.start()
                 deadline = time.monotonic() + 5
@@ -355,6 +502,33 @@ def run_self_test(report_path):
                         and all(call.kwargs["max_workers"] == 32 for call in pools.call_args_list),
                         "线程池上限未使用 CPU 逻辑核心数")
             report["checks"]["independent_minute_and_daily_worker_pools"] = True
+            calculate = app.formula_workers.calculate
+            def fail_minute(formula, period, *args):
+                if period == "minute":
+                    raise RuntimeError("模拟单次分时计算异常")
+                return calculate(formula, period, *args)
+
+            def wait_for_refresh():
+                deadline = time.monotonic() + 10
+                while app.busy and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(.01)
+                require(not app.busy, "单次信号异常阻塞了行情队列")
+
+            with patch.object(app.market, "minute", return_value=public_snapshot), \
+                 patch.object(app.market, "get", side_effect=daily_provider):
+                with patch.object(app.formula_workers, "calculate", side_effect=fail_minute):
+                    app.start()
+                    wait_for_refresh()
+                require("模拟单次分时计算异常" in app.stocks.set("sz000628", "status")
+                        and app.stocks.set("sz000628", "price") != "—"
+                        and "2020-01-03" in app.daily_status["sz000628"], "分时计算异常影响了报价或日线")
+                app.poll(manual=True)
+                wait_for_refresh()
+                require("计算失败" not in app.stocks.set("sz000628", "status")
+                        and app.stocks.set("sz000628", "support") != "—", "下一次分时计算未恢复")
+                app.stop()
+            report["checks"]["quote_and_daily_survive_minute_failure"] = True
             check_time = today.replace(hour=10, minute=0, second=30)
             # 工作日固定样本用于验证信号与日内去重，不产生真实股票预警。
             check_time = check_time - timedelta(days=check_time.weekday())
@@ -429,7 +603,7 @@ def run_self_test(report_path):
             event = {"code": "sz000628", "name": "打包自检（模拟）", "signal": "golden_bull",
                      "change_percent": 1.25, "detail": "独立 EXE 的模拟弹窗测试。"}
             app.config["native"] = True
-            app.notify([event])
+            app.notify([{**event, "detail": "模拟📈" * 100}])
             require(bool(app.popups), "提醒弹窗未显示")
             app.config["native"] = False
             app.notify([event])
@@ -482,6 +656,10 @@ def run_self_test(report_path):
             require((root.winfo_width(), root.winfo_height()) == expected_size,
                     "重新打开后未恢复窗口尺寸")
             report["checks"]["window_size_restored_after_restart"] = True
+            require("board_full" not in app.signal_vars and "board_ignition" in app.signal_vars,
+                    "重启后抓板导入和删除设置未保留")
+            report["popup_burst"] = check_popup_burst(app)
+            report["checks"]["concurrent_popup_burst"] = True
             app.close()
             app, root = None, None
         report["success"] = True

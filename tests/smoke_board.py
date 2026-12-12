@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import App, DEFAULTS
+from daily import GOLDEN_EXTRA_SIGNALS, RETIRED_DAILY_SIGNALS
 from engine import BOARD_SIGNALS, BUILTIN_ORIGINAL_SIGNAL_NAMES, CHINA, atomic_json
 from smoke_sources import pump
 from test_board_formula import sample
@@ -26,15 +27,21 @@ def smoke():
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory)
         atomic_json(path / "settings.json", dict(DEFAULTS, settings_version=9, interval=3600,
-            signals=["moneybag"], native=False, sound=False,
+            signals=["moneybag", "board_ignition"], native=False, sound=False,
             history_hidden_types=["运行", "主力扫板", "突破（分时）(抓板)"],
             stocks=[{"code": s.code, "name": "起爆测试", "enabled": True}]))
         root = tk.Tk()
         app = App(root, path, auto_start=False)
         try:
             root.update()
-            assert app.formula.board is not None and app.config["settings_version"] == 14
-            assert set(app.config["signals"]) == {"moneybag", *BOARD_SIGNALS}
+            assert app.formula.board is None and not (BOARD_SIGNALS.keys() & app.signal_vars.keys())
+            app.board_import_button.invoke()
+            app.delete_imported_signal("board_full")
+            assert "board_full" not in app.signal_vars
+            app.board_import_button.invoke()
+            app.board_import_button.invoke()
+            assert len(app.imports) == 1
+            assert set(app.config["signals"]) == {"moneybag", *BOARD_SIGNALS, *GOLDEN_EXTRA_SIGNALS} - set(RETIRED_DAILY_SIGNALS)
             assert "主力扫板" not in app.history_filter_vars
             assert not app.history_filter_vars["主力扫板(抓板)"].get()
             assert not app.history_filter_vars["突破(抓板)"].get()
@@ -51,7 +58,7 @@ def smoke():
             for key, variable in app.signal_vars.items():
                 variable.set(key == "board_ignition")
             app.read_settings()
-            with patch("app.fetch_snapshot", return_value=prefix) as fetch, \
+            with patch.object(app.market, "minute", return_value=prefix) as fetch, \
                  patch("engine.china_now", return_value=now), patch("app.china_now", return_value=now):
                 app.start()
                 pump(root, lambda: not app.busy)
@@ -74,7 +81,7 @@ def smoke():
                 assert len(app.popups) == 1
                 app.history_filter_checks["起爆（分时）(抓板)"].invoke()
                 assert not any(app.history.set(i, "signal") == "起爆（分时）(抓板)" for i in app.history.get_children())
-                app.signal_checks["board_ignition"].invoke()
+                app.delete_imported_signal("board_ignition")
                 app.stop()
         finally:
             app.close()
@@ -82,10 +89,13 @@ def smoke():
         app = App(root, path, auto_start=False)
         try:
             root.update()
-            assert not app.signal_vars["board_ignition"].get()
+            assert "board_ignition" not in app.signal_vars and "board_full" in app.signal_vars
             assert not app.history_filter_vars["起爆（分时）(抓板)"].get()
             assert app.config["signals"] == [], "再次启动不能重新勾选已关闭的新信号"
             assert any(row.get("event", {}).get("signal") == "board_ignition" for row in app.history_store.load())
+            for key in list(app.imports[0].labels):
+                app.delete_imported_signal(key)
+            assert not app.imports and not app.config["imported_formulas"]
         finally:
             app.close()
     print("BOARD UI SMOKE PASSED: upgrade, six-column checkboxes, real calculation, popup, deduplication, history filter and restart")

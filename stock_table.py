@@ -37,6 +37,8 @@ class StockTable(BorderedTreeview):
 
     def set_quote_color(self, row, current, previous):
         color = quote_color(current, previous)
+        if self.quote_colors.get(row) == color:
+            return
         if color:
             self.quote_colors[row] = color
         else:
@@ -50,6 +52,19 @@ class StockTable(BorderedTreeview):
             self.sparkline_data[row] = (make_series(snapshot.closes, snapshot.minutes),
                                         snapshot.previous if valid_price(snapshot.previous) else None)
         self.repaint_codes()
+
+    @staticmethod
+    def _hide_overlay(widget):
+        if getattr(widget, "_cell_bounds", None) is not None:
+            widget.place_forget()
+            widget._cell_bounds = None
+
+    @staticmethod
+    def _place_overlay(widget, x, y, width, height):
+        bounds = (x, y, width, height)
+        if getattr(widget, "_cell_bounds", None) != bounds:
+            widget.place(x=x, y=y, width=width, height=height)
+            widget._cell_bounds = bounds
 
     def _paint_codes(self):
         self._paint_timer = None
@@ -71,13 +86,13 @@ class StockTable(BorderedTreeview):
         visible = self.visible_rows()
         for row, label in self.code_labels.items():
             if row not in visible:
-                label.place_forget()
+                self._hide_overlay(label)
         for (row, _), label in self.quote_labels.items():
             if row not in visible:
-                label.place_forget()
+                self._hide_overlay(label)
         for row, canvas in self.sparkline_views.items():
             if row not in visible:
-                canvas.place_forget()
+                self._hide_overlay(canvas)
         selected = set(self.selection())
         style = ttk.Style(self)
         has_sparkline = "sparkline" in self["columns"]
@@ -97,7 +112,7 @@ class StockTable(BorderedTreeview):
         if (not box or box[0] + box[2] <= 2 or box[0] >= self.winfo_width() - 1
                 or box[1] >= self.winfo_height() - 1):
             if canvas:
-                canvas.place_forget()
+                self._hide_overlay(canvas)
             return
         if canvas is None:
             canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0, takefocus=False)
@@ -107,13 +122,13 @@ class StockTable(BorderedTreeview):
         x, y, width, height = box
         width, height = max(1, width - 2), max(1, height - 2)
         background = style.lookup("Treeview", "background", ("selected",) if row in selected else ()) or "white"
-        canvas.configure(bg=background)
-        canvas.place(x=x + 1, y=y + 1, width=width, height=min(height, self.winfo_height() - y - 1))
+        self._place_overlay(canvas, x + 1, y + 1, width, min(height, self.winfo_height() - y - 1))
         data = self.sparkline_data.get(row, ((), None))
-        cache = (width, height, data, row in selected)
+        cache = (width, height, data, background)
         if self._sparkline_cache.get(row) == cache:
             return
         self._sparkline_cache[row] = cache
+        canvas.configure(bg=background)
         canvas.delete("all")
         baseline, strokes = geometry(*data, width, height)
         if not strokes:
@@ -136,7 +151,7 @@ class StockTable(BorderedTreeview):
         if (not color or not box or box[0] + box[2] <= 2 or box[0] >= self.winfo_width() - 1
                 or box[1] >= self.winfo_height() - 1):
             if label:
-                label.place_forget()
+                self._hide_overlay(label)
             return
         if label is None:
             label = tk.Label(self, anchor="w", padx=3, borderwidth=0,
@@ -147,10 +162,13 @@ class StockTable(BorderedTreeview):
                 label.bind(sequence, lambda event, seq=sequence: self._relay(event, seq))
             labels[key] = label
         background = style.lookup("Treeview", "background", ("selected",) if row in selected else ()) or "white"
-        label.configure(text=self.set(row, column), fg=color, bg=background)
+        appearance = (self.set(row, column), color, background)
+        if getattr(label, "_cell_appearance", None) != appearance:
+            label.configure(text=appearance[0], fg=color, bg=background)
+            label._cell_appearance = appearance
         x, y, width, height = box
-        label.place(x=x + 1, y=y, width=max(1, width - 2),
-                    height=max(1, min(height - 1, self.winfo_height() - y - 1)))
+        self._place_overlay(label, x + 1, y, max(1, width - 2),
+                            max(1, min(height - 1, self.winfo_height() - y - 1)))
 
     def _relay(self, event, sequence):
         x = event.widget.winfo_x() + event.x

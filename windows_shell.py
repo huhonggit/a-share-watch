@@ -351,7 +351,9 @@ class WindowsTray:
             return
         self.ensure_visible()
         self.item.uFlags = 0x10  # NIF_INFO；保留常驻图标及回调
-        self.item.szInfoTitle, self.item.szInfo = title[:63], content[:255]
+        # The Shell limits these fields in UTF-16 code units, including the terminator.
+        self.item.szInfoTitle = title[:63].encode("utf-16-le", "replace")[:126].decode("utf-16-le", "ignore")
+        self.item.szInfo = content[:255].encode("utf-16-le", "replace")[:510].decode("utf-16-le", "ignore")
         self.item.dwInfoFlags = 1 | 16  # NIIF_INFO | NIIF_NOSOUND
         self.item.uTimeoutOrVersion = 10000
         if not self.shell.Shell_NotifyIconW(1, ctypes.byref(self.item)):

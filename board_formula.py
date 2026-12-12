@@ -4,15 +4,8 @@ from __future__ import annotations
 import math
 import re
 
-from engine import (BOARD_SIGNALS, Calculator, Expression, drawing_arguments,
+from engine import (BOARD_SIGNALS, Calculator, Expression, IntradaySignals, drawing_arguments,
                     formula_definitions, read_text)
-
-
-class IntradaySignals(dict):
-    def __init__(self):
-        super().__init__()
-        self.errors = {}
-        self.context = {}
 
 
 class BoardCalculator(Calculator):
@@ -83,7 +76,7 @@ class BoardFormula:
         for condition in self.conditions.values():
             Expression(condition)
 
-    def calculate(self, snapshot):
+    def calculate(self, snapshot, enabled=None):
         size = len(snapshot.closes)
         result = IntradaySignals()
         c = snapshot.closes
@@ -106,6 +99,9 @@ class BoardFormula:
                    7: [snapshot.current] * size}
         calculator = BoardCalculator(self.definitions, inputs, dynamic, snapshot.code)
         for key, condition in self.conditions.items():
+            if enabled is not None and key not in enabled:
+                continue
+            result.context[key] = {"indicator_file": "抓板起爆分时.txt", "condition": condition}
             try:
                 if not size or len(minutes) != size or minutes[0] not in ("0930", "0931"):
                     raise ValueError("缺少从开盘开始的当日分钟序列")
@@ -115,13 +111,11 @@ class BoardFormula:
                 if len(values) != size:
                     raise ValueError("公式结果与分钟序列不匹配")
                 result[key] = values
-            except (ValueError, OverflowError, RecursionError) as error:
+                if key in ("board_buy", "board_sell"):
+                    result.context[key]["level"] = calculator.name("支撑" if key == "board_buy" else "阻力")
+                elif key == "board_intraday_cross":
+                    result.context[key]["level"] = calculator.name("上穿分时")
+            except Exception as error:
                 result.errors[key] = str(error)
                 result[key] = [0.0] * size
-        for key in self.conditions:
-            result.context[key] = {"indicator_file": "抓板起爆分时.txt", "condition": self.conditions[key]}
-            if key in ("board_buy", "board_sell"):
-                result.context[key]["level"] = calculator.name("支撑" if key == "board_buy" else "阻力")
-            elif key == "board_intraday_cross" and key not in result.errors:
-                result.context[key]["level"] = calculator.name("上穿分时")
         return result

@@ -66,9 +66,8 @@ BOARD_SIGNAL_LABEL_ALIASES = {label: label.removesuffix("（抓板）") + "(抓�
                               for label in BOARD_SIGNALS.values()}
 BOARD_SIGNAL_LABEL_ALIASES["突破（分时）"] = "突破(抓板)"
 BOARD_SIGNALS = {key: BOARD_SIGNAL_LABEL_ALIASES[label] for key, label in BOARD_SIGNALS.items()}
-SIGNALS.update(BOARD_SIGNALS)
-BUILTIN_DEFAULT_SIGNAL_ALIASES = {key: SIGNALS[key] for key, original in BUILTIN_ORIGINAL_SIGNAL_NAMES.items()
-                                  if SIGNALS[key] != original}
+BUILTIN_DEFAULT_SIGNAL_ALIASES = {key: label for key, label in {**SIGNALS, **BOARD_SIGNALS}.items()
+                                  if key in BUILTIN_ORIGINAL_SIGNAL_NAMES and BUILTIN_ORIGINAL_SIGNAL_NAMES[key] != label}
 SIGNAL_LABEL_ALIASES = {"庄": "分时低吸", "钱袋子（银河分时）": "分时买入", "钱袋子(银河分时)": "分时买入",
                         "主力进场（日线）": "强势突破（日线）", "主力进场(日线)": "强势突破（日线）"}
 SIGNAL_LABEL_ALIASES.update(BOARD_SIGNAL_LABEL_ALIASES)
@@ -422,6 +421,13 @@ class Calculator:
         return result
 
 
+class IntradaySignals(dict):
+    def __init__(self):
+        super().__init__()
+        self.errors = {}
+        self.context = {}
+
+
 class Formula:
     def __init__(self, path: Path, galaxy_path: Path | None = None, board_path: Path | None = None):
         self.path = path
@@ -460,9 +466,9 @@ class Formula:
         # 加载时验证所用依赖；不支持的公式在开始盯盘前就报告。
         dummy = [10.0 + i * 0.001 for i in range(120)]
         self.calculate(Snapshot("sh600000", "校验", "20000101", "1000", dummy,
-                                [100.0] * 120, [10.0] * 120, 10, 11, 9, "20000101100000"), 0.3)
+                                [100.0] * 120, [10.0] * 120, 10, 11, 9, "20000101100000"), 0.3, strict=True)
 
-    def calculate(self, snapshot, tolerance):
+    def calculate(self, snapshot, tolerance, *, strict=False):
         c, size = snapshot.closes, len(snapshot.closes)
         inputs = {"C": c, "CLOSE": c, "V": snapshot.volumes, "VOL": snapshot.volumes}
         # DYNAINFO(11) 是即时均价常量，不是分时均价历史序列。
@@ -473,22 +479,36 @@ class Formula:
         dynamic = {3: [snapshot.previous] * size, 5: [snapshot.high] * size,
                    6: [snapshot.low] * size, 11: [average] * size}
         calculator = Calculator(self.definitions, inputs, dynamic)
-        support, resistance = calculator.name("支撑"), calculator.name("阻力")
-        signals = {key: calculator.expression(condition) for key, condition in self.conditions.items()
-                   if key != "moneybag"}
+        signals = IntradaySignals()
+
+        def series(key, calculate, expression):
+            try:
+                return calculate(expression)
+            except Exception as error:
+                if strict:
+                    raise
+                signals.errors[key] = str(error)
+                return [math.nan] * size
+
+        support = series("support", calculator.name, "支撑")
+        resistance = series("pressure", calculator.name, "阻力")
+        for key, condition in self.conditions.items():
+            if key != "moneybag":
+                signals[key] = series(key, calculator.expression, condition)
         if "moneybag" in self.conditions:
             # 两份文件拥有各自的变量作用域，同名变量不能互相覆盖。
             galaxy = Calculator(self.galaxy_definitions, inputs, dynamic)
-            signals["moneybag"] = galaxy.expression(self.conditions["moneybag"])
+            signals["moneybag"] = series("moneybag", galaxy.expression, self.conditions["moneybag"])
         signals["support"] = [float(s > 0 and abs(price / s - 1) * 100 <= tolerance)
                               for price, s in zip(c, support)]
         signals["pressure"] = [float(r > 0 and abs(price / r - 1) * 100 <= tolerance)
                                for price, r in zip(c, resistance)]
-        signals["support_break"] = calculator.expression("LONGCROSS(支撑,C,2)")
-        signals["resistance_break"] = calculator.expression("LONGCROSS(C,阻力,2)")
+        signals["support_break"] = series("support_break", calculator.expression, "LONGCROSS(支撑,C,2)")
+        signals["resistance_break"] = series("resistance_break", calculator.expression, "LONGCROSS(C,阻力,2)")
         if self.board is not None:
             combined = self.board.calculate(snapshot)
             combined.update(signals)
+            combined.errors.update(signals.errors)
             signals = combined
         return signals, support, resistance
 

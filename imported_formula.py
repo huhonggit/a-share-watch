@@ -3,7 +3,9 @@ import hashlib
 import math
 import re
 
-from engine import Calculator, Expression, PRECEDENCE, drawing_arguments, formula_definitions, split_args
+from app_paths import BOARD_FORMULA_NAME, board_formula_path
+from board_formula import BoardFormula
+from engine import BOARD_SIGNALS, Calculator, Expression, PRECEDENCE, drawing_arguments, formula_definitions, split_args
 
 
 def inputs_for(snapshot, period):
@@ -105,12 +107,29 @@ class ImportedFormula:
             if key in enabled:
                 try:
                     result[key] = calculator.expression(condition)
-                except (ValueError, RecursionError, OverflowError):
-                    # A missing field in one imported condition must not suppress built-in alerts.
-                    continue
+                except Exception as error:
+                    if hasattr(result, "errors"):
+                        result.errors[key] = str(error)
+
+
+class ImportedBoardFormula:
+    name = BOARD_FORMULA_NAME
+    period = "minute"
+
+    def __init__(self, removed=()):
+        self.formula = BoardFormula(board_formula_path())
+        self.digest = hashlib.sha256(self.formula.text.encode("utf-8")).hexdigest()[:24]
+        self.labels = {key: label for key, label in BOARD_SIGNALS.items() if key not in removed}
+
+    def calculate(self, snapshot, enabled, result):
+        signals = self.formula.calculate(snapshot, self.labels.keys() & enabled)
+        result.update(signals)
+        result.errors.update(signals.errors)
+        result.context.update(signals.context)
 
 
 def compile_imports(entries):
-    if not isinstance(entries, list):
+    if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
         raise ValueError("导入公式列表格式无效")
-    return tuple(ImportedFormula(**entry) for entry in entries)
+    return tuple(ImportedBoardFormula(entry.get("removed", ())) if entry.get("preset") == "board"
+                 else ImportedFormula(**entry) for entry in entries)

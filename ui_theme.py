@@ -1,6 +1,6 @@
 """Element 风格的桌面组件：浅色卡片、蓝色主按钮及统一提示框。"""
 import tkinter as tk
-from tkinter import ttk
+from tkinter import simpledialog, ttk
 
 BG = "#f5f7fa"
 WHITE = "#ffffff"
@@ -211,6 +211,37 @@ def apply_theme(root, stock_row_height):
     root.option_add("*TCombobox*Listbox.selectForeground", PRIMARY)
 
 
+class _StringDialog(simpledialog.Dialog):
+    def __init__(self, parent, title, message, initialvalue):
+        self.message = message
+        self.initialvalue = initialvalue
+        super().__init__(parent, title)
+
+    def body(self, master):
+        self.configure(bg=WHITE)
+        master.configure(bg=WHITE)
+        content = ttk.Frame(master, padding=(15, 12, 15, 4))
+        content.pack(fill="both", expand=True)
+        ttk.Label(content, text=self.message).pack(anchor="w", pady=(0, 8))
+        self.entry = ttk.Entry(content, width=34)
+        self.entry.pack(fill="x")
+        self.entry.insert(0, self.initialvalue)
+        self.entry.selection_range(0, tk.END)
+        self.entry.icursor(tk.END)
+        return self.entry
+
+    def buttonbox(self):
+        footer = ttk.Frame(self, padding=(20, 4, 20, 16))
+        footer.pack(fill="x")
+        ttk.Button(footer, text="确定", style="Accent.TButton", command=self.ok).pack(side="right")
+        ttk.Button(footer, text="取消", command=self.cancel).pack(side="right", padx=(0, 8))
+        self.bind("<Return>", self.ok)
+        self.bind("<Escape>", self.cancel)
+
+    def apply(self):
+        self.result = self.entry.get()
+
+
 class Dialogs:
     """应用内的 Element 风格模态提示，保持 showinfo/showerror 接口。"""
 
@@ -219,6 +250,9 @@ class Dialogs:
 
     def showinfo(self, title, message, *, parent):
         return self._show(title, message, parent, PRIMARY)
+
+    def askstring(self, title, message, *, parent, initialvalue=""):
+        return _StringDialog(parent, title, message, initialvalue).result
 
     def _show(self, title, message, parent, accent):
         window = tk.Toplevel(parent)
@@ -257,13 +291,17 @@ class Dialogs:
         x = max(0, min(parent.winfo_rootx() + (parent.winfo_width() - width) // 2, parent.winfo_screenwidth() - width))
         y = max(0, min(parent.winfo_rooty() + (parent.winfo_height() - height) // 2, parent.winfo_screenheight() - height - 46))
         window.geometry(f"{width}x{height}+{x}+{y}")
-        previous = parent.grab_current()
+        previous = parent.tk.call("grab", "current", parent._w)
+        previous_status = parent.tk.call("grab", "status", previous) if previous else None
         window.deiconify()
         window.grab_set()
         button.focus_set()
         parent.wait_window(window)
-        if previous is not None and previous.winfo_exists():
-            previous.grab_set()
+        if previous and parent.tk.getboolean(parent.tk.call("winfo", "exists", previous)):
+            if previous_status == "global":
+                parent.tk.call("grab", "set", "-global", previous)
+            else:
+                parent.tk.call("grab", "set", previous)
         return "ok"
 
 

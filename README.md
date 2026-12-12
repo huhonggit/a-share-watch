@@ -65,19 +65,19 @@ python tests/smoke_baidu.py
 
 ## 打包方式
 
-使用带 Tkinter 的 64 位 Python 3.13。本项目发布包使用 Python 3.13.11 构建。在项目根目录运行以下 PowerShell 命令。
+使用带 Tkinter 的 64 位 Python 3.13。本项目发布包使用 Python 3.13.17 构建。在项目根目录运行以下 PowerShell 命令。
 
 ```powershell
 py -3.13 -m venv .build-venv313
 .\.build-venv313\Scripts\python.exe -m pip install -r requirements-build.txt
-.\.build-venv313\Scripts\python.exe build_exe.py
+.\build.cmd
 .\.build-venv313\Scripts\python.exe tests/smoke_exe.py
 ```
 
-如果要复现本机此前验证过的能效核心兼容包，在同一台电脑上将构建命令改为以下命令。掩码与处理器的逻辑核心编号有关，其他电脑使用上面的常规构建命令。
+本机的 `build.cmd` 从 `.build\<计算机名>-affinity.txt` 读取已验证的能效核心掩码，应用于构建进程和生成的 EXE。没有此文件时使用默认处理器调度。也可以在同一台电脑上显式指定掩码。其他机器的逻辑核心编号可能不同。
 
 ```powershell
-.\.build-venv313\Scripts\python.exe build_exe.py --cpu-affinity 0xffff0000
+.\build.cmd --cpu-affinity 0xffff0000
 ```
 
 每次打包新建当前时间命名的目录，输出为 `dist/YYYYMMDD-HHMMSS/A股盯盘.exe`，例如 `dist/20261118-153000/A股盯盘.exe`。程序名始终为 `A股盯盘.exe`；同秒重复导出时目录追加 `-2`、`-3` 等序号，保留此前导出的版本。同目录的 `build-manifest.json` 记录构建时间、文件大小、SHA-256、构建版本和内置雷达页面的 SHA-256。`smoke_exe.py` 默认验证最新成功打包的版本，也可通过 `--exe <路径>` 指定。内置公式位于源码的 `resources/formulas`，修改它们后重新构建即可更新内置版本。

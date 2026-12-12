@@ -75,6 +75,9 @@ def smoke(preview=False):
             root.update()
             edit = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.title() == "编辑盯盘股票")
             assert edit.cget("bg") == WHITE and root.grab_current() == edit
+            root.after(200, root.quit)
+            root.mainloop()
+            assert popup.state() == "withdrawn"
 
             def inspect_dialog():
                 window = next(w for w in edit.winfo_children() if isinstance(w, tk.Toplevel))
@@ -89,6 +92,15 @@ def smoke(preview=False):
             assert dialogs.showerror("提示样式测试", "详细信息可滚动、选择和复制。", parent=edit) == "ok"
             assert root.grab_current() == edit
             edit.destroy()
+            root.after(200, root.quit)
+            root.mainloop()
+            assert popup.winfo_viewable()
+            next(w for w in popup.winfo_children() if isinstance(w, ttk.Button)).invoke()
+            assert not popup.winfo_exists() and popup not in app.popup_timers
+            app.test_popup()
+            popup = app.popups[-1]
+            root.tk.call(popup.protocol("WM_DELETE_WINDOW"))
+            assert not popup.winfo_exists() and popup not in app.popup_timers
 
             def inspect_hidden_parent_dialog():
                 window = next(w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.title() == "托盘提示测试")

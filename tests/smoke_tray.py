@@ -47,7 +47,7 @@ def smoke():
         app = App(root, directory)
         tray = app.notifier
         try:
-            with patch("app.fetch_snapshot", side_effect=lambda code: sample()) as fetch:
+            with patch.object(app.market, "minute", side_effect=lambda code: sample()) as fetch:
                 pump(root, lambda: app.running and not app.busy)
                 assert tray.added and not app.config["native"], "关闭通知时仍应保留托盘"
                 check_window_bounds(root, app)

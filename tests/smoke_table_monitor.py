@@ -72,7 +72,7 @@ def smoke():
                 assert release.wait(5)
                 return copy.deepcopy(sample())
 
-            with patch("app.fetch_snapshot", side_effect=provider):
+            with patch.object(app.market, "minute", side_effect=provider):
                 button.invoke()
                 pump(root, entered.is_set)
                 assert app.running and app.busy and button.instate(["!disabled"])

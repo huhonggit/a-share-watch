@@ -89,7 +89,7 @@ def smoke():
             snapshot = copy.deepcopy(sample())
             return snapshot
 
-        with patch("app.fetch_snapshot", side_effect=provider), \
+        with patch.object(app.market, "minute", side_effect=provider), \
              patch("urllib.request.urlopen", side_effect=AssertionError("此测试不应联网")):
             for source in ("public", "tdx"):
                 settings = directory / source

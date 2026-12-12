@@ -198,8 +198,9 @@ class HistoryTests(unittest.TestCase):
             self.assertEqual(self.store.connection.execute("SELECT payload FROM records WHERE id=?", (identity,)).fetchone()[0], payload)
 
     def test_board_breakout_shorter_name_preserves_previous_names_and_event(self):
-        from engine import SIGNALS
-        self.assertEqual(SIGNALS["board_breakout"], "突破(抓板)")
+        from engine import BOARD_SIGNALS, SIGNALS
+        self.assertNotIn("board_breakout", SIGNALS)
+        self.assertEqual(BOARD_SIGNALS["board_breakout"], "突破(抓板)")
         labels = ("突破（分时）", "突破（分时）(抓板)", "突破(分时)(抓板)")
         event = {"signal": "board_breakout", "price": 10.2}
         for label in labels:

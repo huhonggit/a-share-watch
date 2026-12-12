@@ -1,6 +1,10 @@
 """A 股盯盘桌面程序。运行：python app.py。"""
 from __future__ import annotations
 
+if __name__ == "__main__":
+    from multiprocessing import freeze_support
+    freeze_support()
+
 import copy
 import ctypes
 import json
@@ -17,14 +21,16 @@ import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
-from tkinter import filedialog, simpledialog, ttk
+from tkinter import filedialog, ttk
 from ui_theme import (BG, WHITE, PRIMARY, TEXT, REGULAR, MUTED, LINE,
                       SUCCESS, WARNING, DANGER, ElementCheckbutton, apply_theme, dialogs as messagebox)
 
 from engine import (AlertGate, BOARD_SIGNALS, BUILTIN_DEFAULT_SIGNAL_ALIASES, BUILTIN_ORIGINAL_SIGNAL_NAMES, Formula, SIGNALS, atomic_json, canonical_signal_label, china_now,
-                    fetch_snapshot, is_fresh, normalize_code, truth)
+                    is_fresh, normalize_code)
 from tdx_watchlist import WATCHLIST, detect_watchlist_root, read_watchlist
-from imported_formula import ImportedFormula, compile_imports
+from imported_formula import ImportedBoardFormula, ImportedFormula, compile_imports
+from formula_workers import FormulaWorkers
+from signal_results import SignalResult
 from engine import read_text
 from stock_picker import StockPicker
 from stock_table import STOCK_ROW_HEIGHT, StockTable
@@ -32,8 +38,9 @@ from bordered_table import BorderedTreeview
 from radar import RadarLauncher
 from stock_search import StockSearch
 from app_paths import DATA_DIR, prepare_data_directory, default_daily_formula_paths, default_formula_paths, persistent_icon_path, resource_path
-from daily import DAILY_SIGNALS, GOLDEN_AMOUNT_SIGNALS, GOLDEN_EXTRA_SIGNALS, RETIRED_DAILY_SIGNALS, ZXNH_PERIOD, DailyAlertGate, DailyFormula, DailyProvider, daily_is_fresh
-from history_store import HistoryStore
+from daily import DAILY_SIGNALS, GOLDEN_AMOUNT_SIGNALS, GOLDEN_EXTRA_SIGNALS, RETIRED_DAILY_SIGNALS, ZXNH_PERIOD, DailyFormula
+from market_process import MarketClient
+from history_store import AlertHistoryWriter, HistoryStore
 from windows_shell import TaskbarIdentity, WindowsTray, fit_initial_window, normalize_window_size, show_alert_window
 from windows_shell import set_startup_enabled, startup_enabled
 
@@ -77,6 +84,24 @@ def datetime_display(timestamp):
     return f"{timestamp[4:6]}-{timestamp[6:8]} {timestamp[8:10]}:{timestamp[10:12]}:{timestamp[12:]}"
 
 
+def next_poll_open(now):
+    morning = now.replace(hour=9, minute=30, second=0, microsecond=0)
+    lunch = morning.replace(hour=11)
+    afternoon = morning.replace(hour=13, minute=0)
+    close = afternoon.replace(hour=15)
+    if now.weekday() < 5:
+        if morning <= now < lunch or afternoon <= now < close:
+            return None
+        if lunch <= now < afternoon:
+            return afternoon
+        if now < morning:
+            return morning
+        morning += timedelta(days=1)
+    while morning.weekday() >= 5:
+        morning += timedelta(days=1)
+    return morning
+
+
 def poll_delay(interval, started, now=None):
     """从上一轮开始时刻计算间隔；慢请求不并发补跑，也不再额外等待整个间隔。"""
     now = time.monotonic() if now is None else now
@@ -103,12 +128,6 @@ def apply_app_icon(root, data_dir=None):
             root._taskbar_identity = TaskbarIdentity(root, root._app_icon_path)
         except OSError:
             root._taskbar_identity = None
-
-
-def signal_change(price, previous):
-    if all(math.isfinite(value) and value > 0 for value in (price, previous)):
-        return (price / previous - 1) * 100
-    return None
 
 
 def notification_change(event):
@@ -157,8 +176,6 @@ class App:
             if config.get("settings_version", 1) < 8 and isinstance(self.config["signals"], list):
                 if "batch_sell" not in self.config["signals"]:
                     self.config["signals"].append("batch_sell")
-            if config.get("settings_version", 1) < 10 and isinstance(self.config["signals"], list):
-                self.config["signals"].extend(key for key in BOARD_SIGNALS if key not in self.config["signals"])
             if config.get("settings_version", 1) < 11 and isinstance(self.config["signals"], list):
                 self.config["signals"].extend(key for key in GOLDEN_EXTRA_SIGNALS if key not in self.config["signals"])
             if isinstance(self.config["signals"], list):
@@ -184,6 +201,10 @@ class App:
             if config.get("settings_version", 1) < 14:
                 self.config["signal_aliases"] = {**BUILTIN_DEFAULT_SIGNAL_ALIASES, **self.config["signal_aliases"]}
             self.imports = compile_imports(self.config["imported_formulas"])
+            if isinstance(self.config["signals"], list):
+                imported = {key for item in self.imports for key in item.labels}
+                self.config["signals"] = [key for key in self.config["signals"]
+                                          if key not in BOARD_SIGNALS or key in imported]
             self.validate_config()
             self.config["history_hidden_types"] = list(dict.fromkeys(map(canonical_signal_label, self.config["history_hidden_types"])))
         except (ValueError, TypeError, KeyError) as error:
@@ -202,8 +223,11 @@ class App:
         self.saved_signal_state = copy.deepcopy(state)
         self.state_save_timer = None
         self.gate = AlertGate(state)
-        self.daily_gate = DailyAlertGate(self.gate.state)
-        self.daily_provider = DailyProvider()
+        self.market = MarketClient(self.data_dir / "crashes")
+        self.history_writer = AlertHistoryWriter(self.data_dir)
+        self.pending_history = 0
+        self.last_popup_time = 0.
+        self.last_state_prune = None
         self.daily_status = {}
         self.poll_cancel = threading.Event()
         self.quote_pools = {}
@@ -214,11 +238,13 @@ class App:
         self.auto_start_timer = None
         self.closing = False
         self.formula = None
+        self.formula_workers = FormulaWorkers(self.data_dir / "crashes", min(4, default_quote_workers()))
         self.daily_formula = None
         self.formula_stamp = None
         self.speech_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="speech")
         self.popups = []
         self.popup_timers = {}
+        self.pending_popup_events = []
         self.snapshots = {}
         self.stock_search = StockSearch(self.data_dir / "stock_catalog.json")
         self.picked_name = ""
@@ -620,7 +646,7 @@ class App:
                                   command=command or self.apply_choices)
 
     def signal_labels(self):
-        return {**SIGNALS, **{key: f"{label}（{formula.name}）"
+        return {**SIGNALS, **{key: label if key in BOARD_SIGNALS else f"{label}（{formula.name}）"
                               for formula in self.imports for key, label in formula.labels.items()}}
 
     def display_signal(self, label, event=None):
@@ -631,7 +657,7 @@ class App:
 
     def edit_signal_alias(self, key):
         aliases = self.config["signal_aliases"]
-        value = simpledialog.askstring("信号别名", "输入别名，留空恢复原名。",
+        value = messagebox.askstring("信号别名", "输入别名，留空恢复原名。",
                                        initialvalue=aliases.get(key, ""), parent=self.root)
         if value is None:
             return
@@ -664,6 +690,8 @@ class App:
         for label, period in (("导入日线", "daily"), ("导入分时", "minute")):
             ttk.Button(imports, text=label, command=lambda period=period: self.import_signal_file(period)).pack(
                 side="left", padx=(6, 0))
+        self.board_import_button = ttk.Button(imports, text="导入抓板信号", command=self.import_board_signals)
+        self.board_import_button.pack(side="left", padx=(6, 0))
         area = ttk.Frame(self.signals_tab, padding=(12, 0, 12, 10))
         area.pack(fill="both", expand=True)
         canvas = tk.Canvas(area, bg=WHITE, highlightthickness=0)
@@ -695,8 +723,6 @@ class App:
             period, source = "分时", self.formula_paths[0].name
             if key in DAILY_SIGNALS:
                 period, source = "日线", self.daily_paths[0].name
-            elif key in BOARD_SIGNALS:
-                source = self.formula_paths[-1].name
             elif key == "moneybag":
                 source = self.formula_paths[min(1, len(self.formula_paths) - 1)].name
             if key in imported:
@@ -756,6 +782,25 @@ class App:
             self.add_history_filter(label)
         self.sync_select_all(self.history_all_var, self.history_filter_vars)
         return True
+
+    def import_board_signals(self):
+        entries = list(self.config["imported_formulas"])
+        imports = list(self.imports)
+        index = next((i for i, entry in enumerate(entries) if entry.get("preset") == "board"), len(entries))
+        existing = imports[index].labels if index < len(imports) else {}
+        missing = [key for key in BOARD_SIGNALS if key not in existing]
+        if not missing:
+            self.status_var.set("抓板信号已全部导入。")
+            return
+        try:
+            formula = ImportedBoardFormula()
+        except (OSError, ValueError) as error:
+            messagebox.showerror("导入失败", str(error), parent=self.root)
+            return
+        entries[index:index+1] = [{"preset": "board"}]
+        imports[index:index+1] = [formula]
+        if self.update_imported_signals(entries, tuple(imports), [*self.config["signals"], *missing]):
+            self.status_var.set(f"已导入并启用 {len(missing)} 项抓板信号。")
 
     def import_signal_file(self, period):
         selected = filedialog.askopenfilename(parent=self.root, title="导入通达信公式",
@@ -876,6 +921,7 @@ class App:
 
     def refresh_stocks(self):
         self.stock_rows_ready = True
+        self.stock_by_code = {stock["code"]: stock for stock in self.config["stocks"]}
         selected = self.stocks.selection()
         self.stocks.delete(*self.stocks.get_children())
         self.stocks.quote_colors.clear()
@@ -1053,11 +1099,14 @@ class App:
 
     def load_formula(self):
         try:
+            stamp = self.current_formula_stamp()
+            if self.formula is not None and stamp == self.formula_stamp:
+                return True
             formula = Formula(*self.formula_paths)
             daily_formula = DailyFormula(*self.daily_paths)
             self.formula = formula
             self.daily_formula = daily_formula
-            self.formula_stamp = self.current_formula_stamp()
+            self.formula_stamp = stamp
             self.formula_status_label.pack_forget()
             ready = [label for key, label in DAILY_SIGNALS.items() if key not in daily_formula.unavailable]
             self.formula_status.set("已就绪：吸筹、分时低吸、机构、分时买入、支撑 / 阻力、" + "、".join(ready))
@@ -1150,6 +1199,7 @@ class App:
     def stop(self):
         self.cancel_auto_start()
         self.running = False
+        self.pending_popup_events.clear()
         self.poll_cancel.set()
         self.generation += 1
         if self.timer:
@@ -1166,7 +1216,7 @@ class App:
 
     @property
     def busy(self):
-        return bool(self.pending_quotes)
+        return bool(self.pending_quotes or self.pending_history)
 
     def poll(self, manual=False):
         if self.closing:
@@ -1178,13 +1228,8 @@ class App:
             return
         if not manual:
             now = china_now()
-            resume = now.replace(hour=9, minute=30, second=0, microsecond=0)
-            close = now.replace(hour=15, minute=5, second=0, microsecond=0)
-            if now.weekday() >= 5 or not resume <= now < close:
-                if now >= close:
-                    resume += timedelta(days=1)
-                while resume.weekday() >= 5:
-                    resume += timedelta(days=1)
+            resume = next_poll_open(now)
+            if resume is not None:
                 delay = math.ceil((resume - now).total_seconds() * 1000)
                 self.timer = self.root.after(delay, self.poll)
                 self.status_var.set(f"自动轮询已暂停，将于北京时间 {resume:%m-%d %H:%M} 恢复。")
@@ -1227,29 +1272,34 @@ class App:
             for code in codes:
                 self.set_daily_status(code, "日线提醒未勾选")
         allow_alerts = self.running
-        messages, daily_provider = self.messages, self.daily_provider
+        messages = self.messages
+        cooldown = self.config["cooldown"]
         periods = ("minute", "daily") if check_daily else ("minute",)
 
         def read_one(code, period):
             try:
-                if cancel.is_set():
+                if cancel.is_set() or (not manual and next_poll_open(china_now()) is not None):
                     return
                 if period == "daily":
-                    snapshot = daily_provider.get(code, **daily_options)
+                    snapshot = self.market.get(code, **daily_options)
                 else:
-                    snapshot = fetch_snapshot(code)
+                    snapshot = self.market.minute(code)
                 if cancel.is_set():
                     return
-                if period == "daily":
-                    calculation = daily_formula.calculate(snapshot)
-                else:
-                    calculation = formula.calculate(snapshot, tolerance)
-                result = calculation if period == "daily" else calculation[0]
-                for imported in imports:
-                    if imported.period == period:
-                        imported.calculate(snapshot, enabled, result)
+                source = "daily" if period == "daily" else snapshot.source
+                key = f"{source}:{code}:{snapshot.date}"
+                previous = self.gate.state.get(key)
+                context = (allow_alerts, cooldown, {key: previous} if previous is not None else {},
+                           {key} if key in self.gate.baselines else set(), china_now())
+                try:
+                    result = self.formula_workers.calculate(
+                        daily_formula if period == "daily" else formula,
+                        period, snapshot, tolerance, imports, enabled, context)
+                except Exception as error:
+                    result = SignalResult(f"本次信号计算失败：{error}", support=math.nan, resistance=math.nan)
+                    messages.put(("signal_error", generation, code, period, str(error)))
                 kind = "daily" if period == "daily" else "snapshot"
-                messages.put((kind, generation, allow_alerts, snapshot, calculation))
+                messages.put((kind, generation, code if period == "daily" else snapshot, result))
             except Exception as error:
                 kind = "daily_error" if period == "daily" else "error"
                 messages.put((kind, generation, code, str(error)))
@@ -1270,20 +1320,37 @@ class App:
 
     def save_signal_state(self):
         self.state_save_timer = None
+        if self.pending_history:
+            self.state_save_timer = self.root.after(250, self.save_signal_state)
+            return
+        today = china_now().date()
+        if today != self.last_state_prune:
+            cutoff = (today - timedelta(days=7)).strftime("%Y%m%d")
+            for key in list(self.gate.state):
+                if key.rsplit(":", 1)[-1] < cutoff:
+                    del self.gate.state[key]
+                    self.gate.baselines.discard(key)
+            self.last_state_prune = today
         if self.gate.state == self.saved_signal_state:
             return
-        try:
-            atomic_json(self.state_path, self.gate.state)
-        except OSError as error:
-            self.log("存储错误", "", "", str(error))
-        else:
-            self.saved_signal_state = copy.deepcopy(self.gate.state)
+        # Completed workers replace each stock's entry as a whole.
+        snapshot = self.gate.state.copy()
+        self.saved_signal_state = snapshot
+
+        def saved(future):
+            error = future.exception()
+            if error is not None:
+                self.messages.put(("state_error", None, snapshot, str(error)))
+
+        self.history_writer.save_state(self.state_path, snapshot).add_done_callback(saved)
 
     def drain(self):
         if self.closing:
             return
         notifications = []
-        deadline = time.monotonic() + 0.012
+        alerts = []
+        history_changed = False
+        deadline = time.monotonic() + 0.006
         delay = 10
         try:
             for _ in range(32):
@@ -1291,6 +1358,11 @@ class App:
                     break
                 message = self.messages.get_nowait()
                 kind, generation = message[:2]
+                if kind == "state_error":
+                    if self.saved_signal_state is message[2]:
+                        self.saved_signal_state = None
+                    self.log("存储错误", "", "", message[3])
+                    continue
                 if kind == "done":
                     code = message[2]
                     self.pending_quotes[code] -= 1
@@ -1300,7 +1372,31 @@ class App:
                     if self.state_save_timer is None:
                         self.state_save_timer = self.root.after(250, self.save_signal_state)
                     continue
+                if kind == "history_done":
+                    self.pending_history -= 1
+                    continue
+                if kind == "invalid_alert":
+                    self.log("信号错误", "", "", message[2])
+                    continue
+                if kind == "alert_record":
+                    record = message[2]
+                    self.render_record(record)
+                    history_changed = True
+                    if generation == self.generation and self.running:
+                        notifications.append(record["event"])
+                    continue
+                if kind == "history_failed":
+                    event, label, error = message[2:]
+                    self.status_var.set(f"后台保存提醒失败：{error}")
+                    self.log("提醒", event["code"], label, event["detail"], event["name"], event=event)
+                    if generation == self.generation and self.running:
+                        notifications.append(event)
+                    continue
                 if generation != self.generation:
+                    continue
+                if kind == "signal_error":
+                    _, _, code, period, error = message
+                    self.log("信号错误", code, "", f"{'日线' if period == 'daily' else '分时'}：{error}")
                     continue
                 if kind == "daily_error":
                     _, _, code, error = message
@@ -1308,10 +1404,6 @@ class App:
                     self.set_daily_status(code, "日线获取失败：" + error)
                     if previous != self.daily_status.get(code):
                         self.log("日线错误", code, "", error)
-                    continue
-                if kind == "daily":
-                    _, _, allow_alerts, snapshot, signals = message
-                    self.handle_daily(snapshot, signals, allow_alerts, notifications)
                     continue
                 if kind == "error":
                     _, _, code, error = message
@@ -1324,58 +1416,89 @@ class App:
                         self.stocks.set_sparkline(code)
                     self.log("行情错误", code, "", error)
                     continue
-                _, _, allow_alerts, snapshot, calculation = message
-                signals, support, resistance = calculation
-                self.snapshots[snapshot.code] = (snapshot, support[-1], resistance[-1])
-                self.render_snapshot(snapshot, support[-1], resistance[-1])
-                warnings = [f"{SIGNALS[key]}暂停：{error}" for key, error in getattr(signals, "errors", {}).items()
-                            if key in self.config["signals"]]
-                if warnings and self.stocks.exists(snapshot.code):
+                _, _, item, result = message
+                if self.running:
+                    self.gate.state.update(result.state)
+                    self.gate.baselines.update(result.baselines)
+                    alerts.extend(result.events)
+                if kind == "daily":
+                    self.set_daily_status(item, result.status)
+                    continue
+                snapshot = item
+                self.snapshots[snapshot.code] = (snapshot, result.support, result.resistance)
+                self.render_snapshot(snapshot, result.support, result.resistance)
+                if result.status and self.stocks.exists(snapshot.code):
                     status = self.stocks.set(snapshot.code, "status")
-                    self.stocks.set(snapshot.code, "status", status + " · " + "；".join(warnings))
-                if allow_alerts and self.running:
-                    events = self.gate.process(snapshot, signals, self.config["signals"], self.config["cooldown"])
-                    for event in events:
-                        index = snapshot.minutes.index(event["minute"])
-                        detail = (f"{event['minute'][:2]}:{event['minute'][2:]} 价格 {event['price']:.3f}；"
-                                  f"支撑 {support[index]:.3f} / 阻力 {resistance[index]:.3f}")
-                        context = dict(getattr(signals, "context", {}).get(event["signal"], {}))
-                        if context:
-                            levels = context.pop("level", None)
-                            if levels is not None:
-                                context["level"] = levels[index]
-                            event["indicator"] = context
-                            detail = (f"{event['minute'][:2]}:{event['minute'][2:]} 价格 {event['price']:.3f}；"
-                                      f"指标：{context['indicator_file']}")
-                            if "level" in context:
-                                detail += f"；触发线 {context['level']:.3f}"
-                        event["change_percent"] = signal_change(event["price"], snapshot.previous)
-                        event["detail"] = detail
-                        if event["signal"].startswith("import:"):
-                            detail += f"；公式文件：{self.imported_signal_source(event['signal'])}"
-                            event["detail"] = detail
-                        event["formula"] = (event["signal"].split(":")[1] if event["signal"].startswith("import:")
-                                            else self.formula.digest)
-                        event["source"] = snapshot.source
-                        event["source_detail"] = snapshot.source_detail
-                        self.log("提醒", snapshot.code, self.signal_labels()[event["signal"]], detail, snapshot.name, event=event)
-                        notifications.append(event)
+                    self.stocks.set(snapshot.code, "status", status + " · " + result.status)
                 state = "数据正常" if is_fresh(snapshot) else "休市或数据未更新，不弹窗"
                 self.status_var.set(f"检查于 {china_now():%H:%M:%S} · 公开分时 · 行情 {datetime_display(snapshot.quote_time)} · {state}")
         except queue.Empty:
-            delay = 150
+            delay = 15 if self.pending_history else 150
         except Exception as error:
             self.log("运行错误", "", "", str(error))
             self.write_error()
-        if notifications:
-            self.notify(notifications)
-        self.drain_timer = self.root.after(delay, self.drain)
+        try:
+            if alerts:
+                self.store_alerts(alerts)
+            if history_changed:
+                self.trim_history()
+            self.dispatch_popups(notifications)
+        except Exception as error:
+            self.write_error()
+            self.log("弹窗错误", "", "", str(error))
+        finally:
+            if not self.closing:
+                self.drain_timer = self.root.after(delay, self.drain)
+
+    def store_alerts(self, events):
+        labels = self.signal_labels()
+        generation = self.generation
+        self.pending_history += 1
+
+        def deliver(future):
+            try:
+                for kind, payload in future.result():
+                    self.messages.put((kind, generation, payload))
+            except Exception as error:
+                for event in events:
+                    self.messages.put(("history_failed", generation, event, labels[event["signal"]], str(error)))
+            finally:
+                self.messages.put(("history_done", generation))
+
+        if self.history_store.memory:
+            for event in events:
+                self.messages.put(("history_failed", generation, event, labels[event["signal"]], "仅能保存在内存"))
+            self.messages.put(("history_done", generation))
+        else:
+            self.history_writer.submit(events, labels).add_done_callback(deliver)
+
+    def dispatch_popups(self, notifications):
+        # ttk combobox dropdowns can hold a grab without a Python widget wrapper.
+        if not self.root.tk.call("grab", "current", self.root._w):
+            for popup in self.popups:
+                if popup.state() == "withdrawn":
+                    show_alert_window(popup)
+            if self.busy and time.monotonic() - self.last_popup_time < .15:
+                self.pending_popup_events.extend(notifications)
+                return
+            if self.pending_popup_events:
+                notifications = self.pending_popup_events + notifications
+                self.pending_popup_events = []
+            if notifications:
+                self.notify(notifications)
+                self.last_popup_time = time.monotonic()
+        else:
+            self.pending_popup_events.extend(notifications)
+            # 模态窗口持有 Tk 输入时，避免置顶提醒盖住它且无法点击。
+            for popup in self.popups:
+                if popup.state() != "withdrawn":
+                    popup.withdraw()
 
     def render_snapshot(self, snapshot, support, resistance):
         code = snapshot.code
         if not self.stocks.exists(code):
             return
-        stock = next(s for s in self.config["stocks"] if s["code"] == code)
+        stock = self.stock_by_code[code]
         if not stock["name"] and snapshot.name != code[2:]:
             stock["name"] = snapshot.name
             self.persist()
@@ -1389,50 +1512,19 @@ class App:
         values = (code, stock["name"] or snapshot.name, "", "启用" if stock.get("enabled", True) else "暂停",
                   f"{snapshot.current:.3f}", f"{snapshot.opening:.3f}" if math.isfinite(snapshot.opening) else "—",
                   f"{snapshot.change_percent:+.2f}%" if math.isfinite(snapshot.change_percent) else "—",
-                  f"{support:.3f}", f"{resistance:.3f}",
+                  f"{support:.3f}" if math.isfinite(support) else "—",
+                  f"{resistance:.3f}" if math.isfinite(resistance) else "—",
                   datetime_display(snapshot.quote_time), status, self.daily_status.get(code, "等待日线刷新"))
         self.stocks.item(code, values=values)
         self.stocks.set_quote_color(code, snapshot.current, snapshot.previous)
         self.stocks.set_sparkline(code, snapshot)
 
     def set_daily_status(self, code, text):
+        if self.daily_status.get(code) == text:
+            return
         self.daily_status[code] = text
         if self.stocks.exists(code):
             self.stocks.set(code, "daily", text)
-
-    def handle_daily(self, snapshot, signals, allow_alerts, notifications):
-        date = f"{snapshot.date[:4]}-{snapshot.date[4:6]}-{snapshot.date[6:]}"
-        labels = self.signal_labels()
-        active = [labels[key].replace("（日线）", "") for key, values in signals.items()
-                  if key in self.config["signals"] and truth(values[-1])]
-        fresh = daily_is_fresh(snapshot)
-        status = f"{date} · {' / '.join(active) if active else '无信号'}"
-        warnings = [f"{DAILY_SIGNALS[key]}暂停：{error}" for key, error in getattr(signals, "errors", {}).items()
-                    if key in self.config["signals"]]
-        if warnings:
-            status += " · " + "；".join(warnings)
-        if not fresh:
-            status += " · 休市或未更新，不弹窗"
-        self.set_daily_status(snapshot.code, status)
-        if not allow_alerts or not self.running:
-            return
-        for event in self.daily_gate.process(snapshot, signals, self.config["signals"]):
-            phase = "盘中未收盘，信号可能变化" if china_now().strftime("%H%M") < "1500" else "收盘后检查"
-            detail = f"日线 {date} 价格 {event['price']:.3f}；{phase}；{snapshot.source_detail}"
-            context = getattr(signals, "context", {}).get(event["signal"], {})
-            if context.get("zxnh_mode") == "approximate":
-                detail += (f"；直线拟合近似（{context['zxnh_period']}日），"
-                           f"区间 {context['stage_low']:.3f}–{context['stage_high']:.3f}，"
-                           f"拟合下轨 {context['lower']:.3f}")
-                event.update(context)
-            previous = snapshot.bars[-2].close if len(snapshot.bars) >= 2 else math.nan
-            if event["signal"].startswith("import:"):
-                detail += f"；公式文件：{self.imported_signal_source(event['signal'])}"
-            event.update(detail=detail, formula=(event["signal"].split(":")[1] if event["signal"].startswith("import:")
-                                                 else self.daily_formula.digest), source=snapshot.source,
-                         source_detail=snapshot.source_detail, change_percent=signal_change(event["price"], previous))
-            self.log("提醒", snapshot.code, self.signal_labels()[event["signal"]], detail, snapshot.name, event=event)
-            notifications.append(event)
 
     def add_history_filter(self, label):
         if label in self.history_filter_vars:
@@ -1519,23 +1611,28 @@ class App:
         if not self.closing:
             self.history_timer = self.root.after(60_000, self.prune_history)
 
+    def trim_history(self):
+        if len(self.history_times) <= self.history_page_limit:
+            return
+        children = self.history.get_children()
+        if len(children) > self.history_page_limit:
+            # 只限制已展开的界面行数，数据库仍保留完整三天记录，可继续翻页。
+            for identity in children[self.history_page_limit:]:
+                self.history.delete(identity)
+                self.history_times.pop(identity, None)
+            retained = [identity for identity in children[:self.history_page_limit] if identity in self.history_times]
+            if retained:
+                last = retained[-1]
+                self.history_cursor = (self.history_times[last], int(last[4:]))
+            self.history_more.configure(state="normal")
+
     def log(self, category, code, signal, detail, name="", *, event=None):
         signal = canonical_signal_label(signal)
         self.add_history_filter(signal or category)
         try:
             record = self.history_store.append(category, code, signal, detail, name, event=event)
             self.render_record(record)
-            children = self.history.get_children()
-            if len(children) > self.history_page_limit:
-                # 只限制已展开的界面行数，数据库仍保留完整三天记录，可继续翻页。
-                for identity in children[self.history_page_limit:]:
-                    self.history.delete(identity)
-                    self.history_times.pop(identity, None)
-                retained = [identity for identity in children[:self.history_page_limit] if identity in self.history_times]
-                if retained:
-                    last = retained[-1]
-                    self.history_cursor = (self.history_times[last], int(last[4:]))
-                self.history_more.configure(state="normal")
+            self.trim_history()
         except (OSError, sqlite3.Error) as error:
             # 不递归写日志；保留界面提示，避免磁盘故障让盯盘线程停止。
             self.status_var.set(f"日志保存失败：{error}")
@@ -1580,9 +1677,12 @@ class App:
     def notification_stock_name(self, event):
         code = event["code"]
         placeholders = {code.lower(), code[-6:], "未知股票", ""}
+        name = (event.get("name") or "").strip()
+        if name.lower() not in placeholders:
+            return name
         snapshot = self.snapshots.get(code)
         configured = next((stock["name"] for stock in self.config["stocks"] if stock["code"] == code), "")
-        for name in (event.get("name"), snapshot[0].name if snapshot else None, configured):
+        for name in (snapshot[0].name if snapshot else None, configured):
             name = (name or "").strip()
             if name.lower() not in placeholders:
                 return name
@@ -1590,16 +1690,22 @@ class App:
         return name if name.lower() not in placeholders else code[-6:]
 
     def notify(self, events):
-        title = f"A 股盯盘 · {len(events)} 条信号"
         rows = []
+        labels = self.signal_labels()
         for event in events:
-            name = self.notification_stock_name(event)
-            change, tag = notification_change(event)
-            detail = event["detail"]
-            indicator_file = event.get("indicator", {}).get("indicator_file")
-            if indicator_file:
-                detail = detail.replace(f"；指标：{indicator_file}", "", 1)
-            rows.append((name, self.display_signal(self.signal_labels()[event["signal"]], event), change, tag, detail))
+            try:
+                name = self.notification_stock_name(event)
+                change, tag = notification_change(event)
+                detail = event["detail"]
+                indicator_file = event.get("indicator", {}).get("indicator_file")
+                if indicator_file:
+                    detail = detail.replace(f"；指标：{indicator_file}", "", 1)
+                rows.append((name, self.display_signal(labels[event["signal"]], event), change, tag, detail))
+            except (KeyError, ValueError, TypeError, AttributeError) as error:
+                self.log("信号错误", "", "", f"跳过无法显示的提醒：{error}")
+        if not rows:
+            return
+        title = f"A 股盯盘 · {len(rows)} 条信号"
         lines = [f"{name} · {signal}  {change}\n{detail}"
                  for name, signal, change, _, detail in rows]
         if self.config["speech"] and os.name == "nt":
@@ -1607,7 +1713,10 @@ class App:
             self.speech_executor.submit(self.speak_signal, speech)
         if self.config["sound"] and os.name == "nt":
             import winsound
-            winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+            try:
+                winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+            except (OSError, RuntimeError) as error:
+                self.log("提示音错误", "", "", str(error))
         if self.config["native"]:
             try:
                 self.notifier.notify(title, "\n".join(lines))
@@ -1615,14 +1724,31 @@ class App:
                 self.log("系统通知", "", "", str(error))
 
         popup = tk.Toplevel(self.root)
+        try:
+            self.show_signal_popup(popup, title, rows, lines)
+        except Exception:
+            self.dismiss_popup(popup)
+            raise
+
+    def dismiss_popup(self, popup):
+        timer = self.popup_timers.pop(popup, None)
+        if timer is not None:
+            self.root.after_cancel(timer)
+        if popup in self.popups:
+            self.popups.remove(popup)
+        if popup.winfo_exists():
+            popup.destroy()
+
+    def show_signal_popup(self, popup, title, rows, lines):
         popup.withdraw()
         popup.title("A 股盯盘信号")
         popup.attributes("-topmost", True)
         popup.configure(bg=WHITE, highlightbackground=LINE, highlightthickness=1)
         popup.minsize(300, 150)
         tk.Frame(popup, bg=PRIMARY, height=3).pack(fill="x")
-        tk.Label(popup, text=title, font=("Microsoft YaHei UI", 13, "bold"),
-                 bg=WHITE, fg=TEXT, anchor="w", padx=18, pady=14).pack(fill="x")
+        heading = tk.Label(popup, text=title, font=("Microsoft YaHei UI", 13, "bold"),
+                           bg=WHITE, fg=TEXT, anchor="w", padx=18, pady=14)
+        heading.pack(fill="x")
         tk.Frame(popup, bg=LINE, height=1).pack(fill="x", padx=18)
         summary = f"另有 {len(lines) - 5} 条，详见主窗口记录。" if len(lines) > 5 else ""
         sample = "\n\n".join(lines[:5] + ([summary] if summary else []))
@@ -1630,19 +1756,15 @@ class App:
                                wraplength=416, padx=16, pady=14)
 
         def dismiss():
-            timer = self.popup_timers.pop(popup, None)
-            if timer:
-                self.root.after_cancel(timer)
-            if popup in self.popups:
-                self.popups.remove(popup)
-            if popup.winfo_exists():
-                popup.destroy()
+            self.dismiss_popup(popup)
 
-        ttk.Button(popup, text="知道了", command=dismiss, style="Accent.TButton").pack(side="bottom", anchor="e", padx=16, pady=(0, 14))
+        button = ttk.Button(popup, text="知道了", command=dismiss, style="Accent.TButton")
+        button.pack(side="bottom", anchor="e", padx=16, pady=(0, 14))
         popup.protocol("WM_DELETE_WINDOW", dismiss)
-        popup.update_idletasks()
         width = round(450 * 1.15)
-        height = round((popup.winfo_reqheight() + measurement.winfo_reqheight()) * 1.15)
+        # Measure individual controls without flushing the entire main window's idle queue.
+        height = round((heading.winfo_reqheight() + button.winfo_reqheight() + 20 +
+                        measurement.winfo_reqheight()) * 1.15)
         measurement.destroy()
         saved = self.config.get("popup_size")
         if (isinstance(saved, dict) and type(saved.get("width")) is int and
@@ -1681,30 +1803,27 @@ class App:
         # 根据仍在显示的窗口找空位。底部空出来后，新弹窗直接使用底部。
         while True:
             occupied = [(item.winfo_x(), item.winfo_y(), item.winfo_width(), item.winfo_height())
-                        for item in self.popups if item.winfo_viewable()]
+                        if item.winfo_viewable() else item._initial_bounds for item in self.popups]
             y = popup_y(x, width, height, top, bottom, occupied)
             if y is not None and len(self.popups) < 3:
                 break
-            old = self.popups.pop(0)
-            timer = self.popup_timers.pop(old, None)
-            if timer is not None:
-                self.root.after_cancel(timer)
-            old.destroy()
+            self.dismiss_popup(self.popups[0])
         popup.positionfrom("program")
         geometry = f"{width}x{height}+{x}+{y}"
+        popup._initial_bounds = (x, y, width, height)
         popup.geometry(geometry)
         self.popups.append(popup)
         self.popup_timers[popup] = self.root.after(self.config["duration"] * 1000, dismiss)
         show_alert_window(popup)
         # Windows can replace the requested position when mapping a new window.
         popup.geometry(geometry)
-        popup.update_idletasks()
-        last_size = (popup.winfo_width(), popup.winfo_height())
+        last_size = (width, height)
 
         def remember_size(event):
             nonlocal last_size
             size = (event.width, event.height)
-            if event.widget != popup or popup.state() != "normal" or size == last_size:
+            if (event.widget != popup or popup.state() != "normal" or size == last_size
+                    or event.width < 300 or event.height < 150):
                 return
             last_size = size
             self.config["popup_size"] = {"width": event.width, "height": event.height}
@@ -1774,6 +1893,9 @@ class App:
             self.root.after_cancel(timer)
         for pool in self.quote_pools.values():
             pool.shutdown(wait=False, cancel_futures=True)
+        self.market.close()
+        self.formula_workers.close()
+        self.history_writer.close()
         self.speech_executor.shutdown(wait=False, cancel_futures=True)
         self.notifier.dispose()
         try:

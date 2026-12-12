@@ -49,7 +49,7 @@ def smoke():
             assert app.search_context() == ("public", "")
             assert not hasattr(app, "source_choice") and not hasattr(app, "local_market")
             assert not hasattr(app, "tdx_refresher")
-            with patch("app.fetch_snapshot", side_effect=provider):
+            with patch.object(app.market, "minute", side_effect=provider):
                 app.start()
                 pump(root, entered.is_set)
                 app.stop()

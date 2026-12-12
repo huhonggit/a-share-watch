@@ -56,7 +56,7 @@ def smoke():
 
         try:
             with patch("app.china_now", return_value=datetime(2026, 12, 3, 10)), \
-                 patch("app.fetch_snapshot", side_effect=provider), patch.object(app.daily_provider, "get", side_effect=daily_provider), \
+                 patch.object(app.market, "minute", side_effect=provider), patch.object(app.market, "get", side_effect=daily_provider), \
                  patch("app.os.cpu_count", return_value=2), patch("app.ThreadPoolExecutor", wraps=ThreadPoolExecutor) as pools:
                 app.start()
                 pump(root, lambda: all(event.is_set() for event in minute_entered.values())
@@ -85,7 +85,7 @@ def smoke():
                 assert {call.kwargs["thread_name_prefix"] for call in pools.call_args_list} == {"minute-quote", "daily-quote"}
             # 停止后重新启动时复用现有线程池。
             with patch("app.os.cpu_count", return_value=None), patch("app.ThreadPoolExecutor", wraps=ThreadPoolExecutor) as pools, \
-                 patch("app.fetch_snapshot", side_effect=provider), patch.object(app.daily_provider, "get", side_effect=daily_provider):
+                 patch.object(app.market, "minute", side_effect=provider), patch.object(app.market, "get", side_effect=daily_provider):
                 app.start()
                 pump(root, lambda: not app.busy)
                 app.stop()

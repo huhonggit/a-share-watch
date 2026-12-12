@@ -4,7 +4,9 @@ from app_paths import bundled_formula_paths
 import hashlib
 import importlib.metadata
 import json
+import os
 import platform
+import runpy
 import subprocess
 import sys
 from datetime import datetime
@@ -27,6 +29,7 @@ def create_release_directory(dist, now=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cpu-affinity", type=lambda value: int(value, 0),
+                        default=os.environ.get("ASHARE_BUILD_AFFINITY"),
                         help="为此构建设置 Windows 进程的 CPU 亲和性掩码，例如 0xffff0000")
     args = parser.parse_args()
     if args.cpu_affinity is not None and not 0 < args.cpu_affinity < 1 << 64:
@@ -72,6 +75,8 @@ def apply_cpu_affinity():
 
 apply_cpu_affinity()
 """, encoding="utf-8")
+        # Build workers inherit the same CPU selection as the packaged application.
+        runpy.run_path(str(hook))
         command[-1:-1] = ["--runtime-hook", str(hook)]
     subprocess.run(command, cwd=root, check=True)
     exe = release / "A股盯盘.exe"

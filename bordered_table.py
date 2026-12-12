@@ -10,6 +10,7 @@ class BorderedTreeview(ttk.Treeview):
         scroll = {axis: kwargs.pop(axis + "scrollcommand", None) for axis in ("x", "y")}
         self._grid_timer = None
         self._grid_lines = []
+        self._grid_boxes = []
         self._last_border_press = None
         self._scroll_callbacks = {}
         self._grid_ready = False
@@ -88,6 +89,9 @@ class BorderedTreeview(ttk.Treeview):
                         x = box[0] + box[2] - 1
                         if 1 < x < width - 1:
                             boxes.append((x, top, 1, max(1, bottom - top)))
+        if boxes == self._grid_boxes:
+            return
+        self._grid_boxes = boxes
         for index, box in enumerate(boxes):
             if index == len(self._grid_lines):
                 line = tk.Frame(self, background=BORDER, borderwidth=0, takefocus=False)

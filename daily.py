@@ -154,6 +154,8 @@ class DailyFormula:
         checked = self.calculate(DailySnapshot("sh600000", "校验", dummy, "20000409150000", "public", "",
                                                current_average=10, average_time="20000409150000"))
         self.unavailable.update(checked.errors)
+        if "golden_bull" in checked.errors:
+            raise ValueError(checked.errors["golden_bull"])
 
     def calculate(self, snapshot):
         validate_bars(snapshot.bars)
@@ -183,9 +185,7 @@ class DailyFormula:
                 if key in GOLDEN_AMOUNT_SIGNALS and not all(math.isfinite(value) and value >= 0 for value in inputs["AMOUNT"]):
                     raise ValueError(snapshot.amount_error or "日线缺少真实成交额 AMOUNT")
                 result[key] = values
-            except ValueError as error:
-                if key == "golden_bull":
-                    raise
+            except Exception as error:
                 result[key] = [math.nan] * len(snapshot.bars)
                 result.errors[key] = str(error)
         return result

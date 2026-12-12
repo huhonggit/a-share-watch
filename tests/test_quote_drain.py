@@ -8,13 +8,28 @@ from app import App
 
 
 class QuoteDrainTests(unittest.TestCase):
+    def test_popup_failure_does_not_stop_next_drain(self):
+        app = SimpleNamespace(closing=False, messages=queue.Queue(), root=Mock(), pending_history=0,
+                              dispatch_popups=Mock(side_effect=[RuntimeError("模拟弹窗失败"), None]),
+                              write_error=Mock(), log=Mock())
+        app.drain = lambda: App.drain(app)
+        app.drain()
+        app.log.assert_called_once_with("弹窗错误", "", "", "模拟弹窗失败")
+        app.write_error.assert_called_once()
+        delay, next_drain = app.root.after.call_args.args
+        self.assertEqual(delay, 150)
+        next_drain()
+        self.assertEqual(app.dispatch_popups.call_count, 2)
+        self.assertEqual(app.root.after.call_count, 2)
+
     def test_burst_yields_and_schedules_only_one_state_write(self):
         messages = queue.Queue()
         pending = {str(index): 1 for index in range(80)}
         for code in pending:
             messages.put(("done", 0, code))
         app = SimpleNamespace(closing=False, messages=messages, pending_quotes=pending,
-                              root=Mock(), drain=Mock(), state_path=None,
+                              root=Mock(tk=Mock(call=Mock(return_value=""))), drain=Mock(), state_path=None,
+                              dispatch_popups=Mock(),
                               gate=SimpleNamespace(state={}), state_save_timer=None,
                               save_signal_state=Mock())
         with patch("app.atomic_json", side_effect=lambda *_: time.sleep(0.004)) as write:

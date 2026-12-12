@@ -7,7 +7,8 @@ from contextlib import closing
 import tempfile
 from pathlib import Path
 
-FORMULA_NAMES = ("分时备份.txt", "银河分时.txt", "抓板起爆分时.txt")
+FORMULA_NAMES = ("分时备份.txt", "银河分时.txt")
+BOARD_FORMULA_NAME = "抓板起爆分时.txt"
 DAILY_FORMULA_NAMES = ("金牛副.txt",)
 
 
@@ -70,7 +71,11 @@ def persistent_icon_path(data_dir=None):
 
 
 def bundled_formula_paths():
-    return default_formula_paths(FORMULA_NAMES + DAILY_FORMULA_NAMES)
+    return default_formula_paths(FORMULA_NAMES + DAILY_FORMULA_NAMES + (BOARD_FORMULA_NAME,))
+
+
+def board_formula_path():
+    return resource_path("formulas") / BOARD_FORMULA_NAME
 
 
 def default_formula_paths(names=FORMULA_NAMES):

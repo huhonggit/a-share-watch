@@ -24,8 +24,8 @@ def smoke():
         app = App(root, path, auto_start=False)
         try:
             with patch("app.china_now", return_value=NOW), patch("daily.china_now", return_value=NOW), \
-                 patch("app.fetch_snapshot", side_effect=ValueError("模拟分钟接口失败")), \
-                 patch.object(app.daily_provider, "get", return_value=sample()):
+                 patch.object(app.market, "minute", side_effect=ValueError("模拟分钟接口失败")), \
+                 patch.object(app.market, "get", return_value=sample()):
                 app.start()
                 pump(root, lambda: not app.busy)
                 assert "2026-11-18" in app.stocks.set("sz000628", "daily")
@@ -60,8 +60,8 @@ def smoke():
             app = App(root, low_settings, daily_paths=(golden,), auto_start=False)
             try:
                 with patch("app.china_now", return_value=NOW), patch("daily.china_now", return_value=NOW), \
-                     patch("app.fetch_snapshot", side_effect=ValueError("模拟分钟失败")), \
-                     patch.object(app.daily_provider, "get", return_value=snapshot) as provider:
+                     patch.object(app.market, "minute", side_effect=ValueError("模拟分钟失败")), \
+                     patch.object(app.market, "get", return_value=snapshot) as provider:
                     app.start()
                     pump(root, lambda: not app.busy)
                     provider.assert_called_with("sz000628", include_amount=True)
@@ -80,8 +80,8 @@ def smoke():
         app = App(root, path, auto_start=False)
         try:
             with patch("app.china_now", return_value=NOW), patch("daily.china_now", return_value=NOW), \
-                 patch("app.fetch_snapshot", side_effect=ValueError("模拟分钟接口失败")), \
-                 patch.object(app.daily_provider, "get", return_value=sample()):
+                 patch.object(app.market, "minute", side_effect=ValueError("模拟分钟接口失败")), \
+                 patch.object(app.market, "get", return_value=sample()):
                 app.start()
                 pump(root, lambda: not app.busy)
                 assert not app.popups, "重启后不应重弹已发日线信号"

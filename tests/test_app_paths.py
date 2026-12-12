@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app_paths import (FORMULA_NAMES, DAILY_FORMULA_NAMES, bundled_formula_paths,
+from app_paths import (FORMULA_NAMES, DAILY_FORMULA_NAMES, board_formula_path, bundled_formula_paths,
                        default_formula_paths, default_daily_formula_paths, persistent_icon_path, resource_path)
 from engine import Formula
 from daily import DailyFormula
@@ -36,7 +36,7 @@ class ResourceTests(unittest.TestCase):
             self.assertEqual(paths, bundled_formula_paths()[:len(FORMULA_NAMES)])
             self.assertIn("moneybag", Formula(*paths).conditions)
             daily_paths = default_daily_formula_paths()
-            self.assertEqual(daily_paths, bundled_formula_paths()[len(FORMULA_NAMES):])
+            self.assertEqual(daily_paths + (board_formula_path(),), bundled_formula_paths()[len(FORMULA_NAMES):])
             self.assertIn("golden_bull", DailyFormula(*daily_paths).formulas)
 
     def test_desktop_and_exe_neighbor_cannot_override_bundled_formulas(self):
@@ -54,7 +54,7 @@ class ResourceTests(unittest.TestCase):
                      patch.object(sys, "executable", str(root / "program" / "A股盯盘.exe")), \
                      patch.object(sys, "frozen", frozen, create=True):
                     paths = default_formula_paths() + default_daily_formula_paths()
-                    self.assertEqual(paths, bundled_formula_paths())
+                    self.assertEqual(paths + (board_formula_path(),), bundled_formula_paths())
                     self.assertIn("moneybag", Formula(*paths[:len(FORMULA_NAMES)]).conditions)
                     self.assertIn("golden_bull", DailyFormula(*paths[len(FORMULA_NAMES):]).formulas)
 

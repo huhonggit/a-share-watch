@@ -5,15 +5,17 @@ import hashlib
 import json
 import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from engine import CHINA, SIGNALS, SIGNAL_LABEL_ALIASES, canonical_signal_label, china_now
+from engine import BOARD_SIGNALS, CHINA, SIGNALS, SIGNAL_LABEL_ALIASES, atomic_json, canonical_signal_label, china_now
 
 
 class HistoryStore:
     def __init__(self, directory, *, memory=False):
         self.directory = Path(directory)
+        self.memory = memory
         self.directory.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(":memory:" if memory else self.directory / "history.sqlite3", timeout=3)
         try:
@@ -148,7 +150,7 @@ class HistoryStore:
                                 continue
                             signal = str(event.get("signal", "提醒"))
                             key = f"{path.name}:{index}:{hashlib.sha256(line.encode('utf-8')).hexdigest()}"
-                            record = self.append("提醒", str(event.get("code", "")), SIGNALS.get(signal, signal),
+                            record = self.append("提醒", str(event.get("code", "")), SIGNALS.get(signal, BOARD_SIGNALS.get(signal, signal)),
                                 str(event.get("detail", "")), str(event.get("name", "")), event=event,
                                 now=stamp, legacy_key=key, commit=False)
                             imported += record is not None
@@ -163,3 +165,38 @@ class HistoryStore:
 
     def close(self):
         self.connection.close()
+
+
+class AlertHistoryWriter:
+    """Commit accepted alert batches in order using a connection owned by the writer."""
+    def __init__(self, directory):
+        self.directory = directory
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="alert-history")
+        self.store = None
+
+    def submit(self, events, labels):
+        return self.executor.submit(self._append, events, labels)
+
+    def save_state(self, path, state):
+        return self.executor.submit(atomic_json, path, state)
+
+    def _append(self, events, labels):
+        if self.store is None:
+            self.store = HistoryStore(self.directory)
+        result = []
+        with self.store.connection:
+            for event in events:
+                try:
+                    record = self.store.append("提醒", event["code"], labels[event["signal"]], event["detail"],
+                                               event["name"], event=event, commit=False)
+                    result.append(("alert_record", record))
+                except (KeyError, ValueError, TypeError, sqlite3.DataError, sqlite3.IntegrityError) as error:
+                    result.append(("invalid_alert", f"跳过无法保存的提醒：{error}"))
+        return result
+
+    def close(self):
+        def close_store():
+            if self.store is not None:
+                self.store.close()
+        self.executor.submit(close_store)
+        self.executor.shutdown(wait=True)

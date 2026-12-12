@@ -34,7 +34,7 @@ def smoke():
         root = tk.Tk()
         app = App(root, settings, auto_start=False)
         try:
-            with patch("app.fetch_snapshot", side_effect=market.fetch), patch("engine.china_now", return_value=NOW), \
+            with patch.object(app.market, "minute", side_effect=market.fetch), patch("engine.china_now", return_value=NOW), \
                  patch("app.china_now", return_value=NOW), patch("public_market.china_now", return_value=NOW), \
                  patch("baidu_market.china_now", return_value=NOW):
                 app.start()

@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app_paths import default_formula_paths
+from app_paths import board_formula_path, default_formula_paths
 from board_formula import BoardFormula
 from engine import AlertGate, BOARD_SIGNALS, CHINA, Calculator, Formula, Snapshot
 
@@ -49,13 +49,14 @@ def filtered(values, n):
 class BoardFormulaTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.formula = BoardFormula(default_formula_paths()[2])
+        cls.formula = BoardFormula(board_formula_path())
 
     def test_active_conditions_only_and_scope_isolated(self):
         self.assertEqual(self.formula.conditions.keys(), BOARD_SIGNALS.keys())
         self.assertNotIn("派发", self.formula.conditions)
         snapshot = sample()
-        main, galaxy, board = default_formula_paths()
+        main, galaxy = default_formula_paths()
+        board = board_formula_path()
         original = Formula(main, galaxy).calculate(snapshot, .3)
         combined = Formula(main, galaxy, board).calculate(snapshot, .3)
         self.assertFalse(combined[0].errors)
@@ -166,7 +167,8 @@ class BoardFormulaTests(unittest.TestCase):
         self.assertEqual(set(self.formula.calculate(s).errors), set(BOARD_SIGNALS))
 
     def test_original_text_changes_drive_conditions_and_digest(self):
-        main, galaxy, board = default_formula_paths()
+        main, galaxy = default_formula_paths()
+        board = board_formula_path()
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / board.name
             text = self.formula.text.replace("对昨日涨幅:=(C/DYNAINFO(3)-1)*100<=4.50;",
