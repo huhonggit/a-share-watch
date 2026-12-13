@@ -109,7 +109,7 @@ class ElementCheckbutton(tk.Checkbutton):
 
     def configure(self, cnf=None, **kwargs):
         result = super().configure(cnf, **kwargs)
-        if self._ready and (cnf or kwargs):
+        if self._ready and (cnf or "state" in kwargs or "variable" in kwargs or "tristatevalue" in kwargs):
             self._refresh()
         return result
 

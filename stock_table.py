@@ -24,9 +24,11 @@ class StockTable(BorderedTreeview):
         self.sparkline_data = {}
         self.sparkline_views = {}
         self._sparkline_cache = {}
+        self._visible_rows = set()
+        self._previous_rows = set()
         self._paint_timer = None
         self._last_code_press = None
-        for event in ("<Configure>", "<Expose>", "<Map>", "<<TreeviewSelect>>", "<B1-Motion>", "<ButtonRelease-1>"):
+        for event in ("<Configure>", "<Map>", "<<TreeviewSelect>>", "<B1-Motion>", "<ButtonRelease-1>"):
             self.bind(event, lambda _: self.repaint_codes(), add="+")
         self.bind("<Motion>", self._pointer, add="+")
         self.bind("<Destroy>", self._destroy, add="+")
@@ -71,19 +73,23 @@ class StockTable(BorderedTreeview):
         if not self.winfo_ismapped():
             return
         rows = set(self.get_children())
-        for row in set(self.code_labels) - rows:
+        visible = self.visible_rows()
+        current = set(visible)
+        if current != self._visible_rows:
+            self._previous_rows, self._visible_rows = self._visible_rows, current
+        retained = rows & (current | self._previous_rows)
+        for row in set(self.code_labels) - retained:
             self.code_labels.pop(row).destroy()
         for key in list(self.quote_labels):
-            if key[0] not in rows:
+            if key[0] not in retained:
                 self.quote_labels.pop(key).destroy()
         for row in set(self.quote_colors) - rows:
             self.quote_colors.pop(row, None)
-        for row in set(self.sparkline_views) - rows:
+        for row in set(self.sparkline_views) - retained:
             self.sparkline_views.pop(row).destroy()
             self._sparkline_cache.pop(row, None)
         for row in set(self.sparkline_data) - rows:
             self.sparkline_data.pop(row, None)
-        visible = self.visible_rows()
         for row, label in self.code_labels.items():
             if row not in visible:
                 self._hide_overlay(label)

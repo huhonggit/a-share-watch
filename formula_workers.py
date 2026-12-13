@@ -1,10 +1,10 @@
 """在可重建的子进程中计算行情，避免原生计算故障关闭盯盘主窗口。"""
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import CancelledError, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from datetime import timedelta
 from multiprocessing import get_context
 import os
-from queue import LifoQueue
+from queue import Empty, LifoQueue
 from threading import Lock
 from time import monotonic
 
@@ -45,16 +45,24 @@ class FormulaWorkers:
             self.available.put(index)
         self.closed = False
 
-    def calculate(self, formula, period, snapshot, tolerance, imports, enabled, context=None):
-        return self.run(calculate_quote, formula, period, snapshot, tolerance, imports, enabled, context, monotonic())
+    def calculate(self, formula, period, snapshot, tolerance, imports, enabled, context=None, cancel=None):
+        return self.run(calculate_quote, formula, period, snapshot, tolerance, imports, enabled, context,
+                        monotonic(), cancel=cancel)
 
-    def run(self, function, *args):
+    def run(self, function, *args, cancel=None):
         # Admit one job per independent executor. A native crash cannot cancel sibling jobs.
-        index = self.available.get()
+        while True:
+            if self.closed or (cancel is not None and cancel.is_set()):
+                raise CancelledError()
+            try:
+                index = self.available.get(timeout=.1)
+                break
+            except Empty:
+                continue
         try:
             with self.lock:
-                if self.closed:
-                    raise RuntimeError("公式计算已关闭")
+                if self.closed or (cancel is not None and cancel.is_set()):
+                    raise CancelledError()
                 pool = self.pools[index]
                 if pool is None:
                     pool = ProcessPoolExecutor(

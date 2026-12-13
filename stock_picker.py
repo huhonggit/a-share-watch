@@ -223,6 +223,9 @@ class StockPicker(ttk.Frame):
         # 解除变量回调及业务回调的引用环，Tk 变量应由界面线程释放。
         self.variable.trace_remove("write", self.trace)
         self.context = self.on_pick = self.on_submit = self.on_change = None
+        # The picker and its child widgets reference each other. Release Tcl
+        # variables here, before another thread can collect that Python cycle.
+        self.variable = self.hint = None
         for timer in (self.timer, self.poll_timer, self.focus_timer):
             if timer:
                 self.after_cancel(timer)

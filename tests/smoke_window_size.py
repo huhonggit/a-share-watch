@@ -1,5 +1,7 @@
 """窗口尺寸自动保存、最大化/托盘/最小化保护、重启和屏幕限制回归。"""
 import json
+import os
+import time
 import sys
 import tempfile
 import tkinter as tk
@@ -36,6 +38,21 @@ def smoke():
             expected = {"width": target[0], "height": target[1], "maximized": False}
             pump(root, lambda: app.config["window_size"] == expected)
             assert saved(directory) == expected, "调整后应自动落盘，不依赖退出"
+            if os.name == "nt":
+                redraw = app.resize_redraw
+                assert redraw and not redraw.paused
+                with patch.object(redraw, "dragging", return_value=True):
+                    root.geometry(f"{target[0]-40}x{target[1]-30}")
+                    root.update()
+                    assert redraw.paused
+                    held_until = time.monotonic() + .45
+                    pump(root, lambda: time.monotonic() >= held_until)
+                    assert app.tabs.winfo_width() == target[0]
+                    assert saved(directory) == expected
+                pump(root, lambda: not redraw.paused and app.tabs.winfo_width() == root.winfo_width())
+                assert app.tabs.winfo_viewable()
+                root.geometry(f"{target[0]}x{target[1]}")
+                root.update()
             child = tk.Toplevel(root)
             child.geometry("200x100")
             root.update()

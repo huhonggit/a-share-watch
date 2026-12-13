@@ -9,6 +9,7 @@ from tkinter import ttk
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import App, DEFAULTS
 from engine import atomic_json
+from smoke_sources import pump
 
 
 def smoke():
@@ -55,6 +56,7 @@ def smoke():
         assert stock_height == old_height + 3 * row_height
         assert app.config["stock_rows"] == 15
         app.log("测试", "sz000628", "", "隐藏记录页时也应更新")
+        pump(root, lambda: not app.pending_history)
         records = app.history.get_children()
         app.tabs.select(app.records_tab)
         root.update()

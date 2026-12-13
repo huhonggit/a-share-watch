@@ -6,8 +6,11 @@ import json
 import math
 import operator
 import re
+import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -220,13 +223,23 @@ class Expression:
                     self.take()
             if self.take() != ")":
                 raise ValueError("公式函数括号不匹配")
-            left = ("call", token.upper(), args)
+            left = ("call", token.upper(), tuple(args))
         else:
             left = ("name", token.upper())
         while self.peek() in PRECEDENCE and PRECEDENCE[self.peek()] >= minimum:
             op = self.take().upper()
             left = ("binary", op, left, self.parse(PRECEDENCE[op] + 1))
         return left
+
+
+@lru_cache(maxsize=512)
+def _cached_tree(source):
+    return Expression(source).tree
+
+
+def expression_tree(source):
+    # Large custom expressions are evaluated normally without retaining their trees.
+    return _cached_tree(source) if len(source) <= 2048 else Expression(source).tree
 
 
 def truth(value):
@@ -246,14 +259,14 @@ class Calculator:
             raise ValueError(f"未支持或循环引用的公式变量：{name}")
         self.resolving.add(name)
         try:
-            values = self.evaluate(Expression(self.definitions[name]).tree)
+            values = self.evaluate(expression_tree(self.definitions[name]))
             self.cache[name] = values
             return values
         finally:
             self.resolving.remove(name)
 
     def expression(self, expression):
-        return self.evaluate(Expression(expression).tree)
+        return self.evaluate(expression_tree(expression))
 
     def evaluate(self, node):
         kind = node[0]
@@ -656,6 +669,21 @@ class AlertGate:
 def atomic_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    temporary.replace(path)
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    output = tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", suffix=".tmp",
+                                         delete=False, mode="w", encoding="utf-8")
+    temporary = Path(output.name)
+    try:
+        with output:
+            output.write(payload)
+        for attempt in range(8):
+            try:
+                temporary.replace(path)
+                break
+            except PermissionError as error:
+                # Windows may briefly deny replacement while another handle is open.
+                if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 7:
+                    raise
+                time.sleep(.004 * 2 ** attempt)
+    finally:
+        temporary.unlink(missing_ok=True)

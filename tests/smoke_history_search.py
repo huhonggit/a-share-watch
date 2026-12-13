@@ -53,9 +53,12 @@ def smoke():
                 app.log("提醒", "sz000628", "分时买入", "被股票筛选隐藏", "高新发展")
                 assert len(app.history.get_children()) == 1
                 app.log("提醒", "sh688172", "分时买入", "匹配的新记录", "燕东微")
+                pump(root, lambda: not app.pending_history)
                 assert len(app.history.get_children()) == 2
-                with patch.object(app.history_store, "append", side_effect=sqlite3.OperationalError("模拟磁盘故障")):
+                with patch.object(HistoryStore, "append", side_effect=sqlite3.OperationalError("模拟磁盘故障")):
                     app.log("提醒", "sz000628", "分时买入", "其它股票不能穿过筛选", "高新发展")
+                    pump(root, lambda: not app.pending_history)
+                    assert "模拟磁盘故障" in app.status_var.get()
                     assert len(app.history.get_children()) == 2
                 app.history_search_var.set("not_a_real_stock_xyz")
                 app.history_search_button.invoke()

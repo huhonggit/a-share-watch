@@ -18,7 +18,9 @@ import threading
 import time
 import traceback
 import tkinter as tk
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from tkinter import filedialog, ttk
@@ -41,7 +43,7 @@ from app_paths import DATA_DIR, prepare_data_directory, default_daily_formula_pa
 from daily import DAILY_SIGNALS, GOLDEN_AMOUNT_SIGNALS, GOLDEN_EXTRA_SIGNALS, RETIRED_DAILY_SIGNALS, ZXNH_PERIOD, DailyFormula
 from market_process import MarketClient
 from history_store import AlertHistoryWriter, HistoryStore
-from windows_shell import TaskbarIdentity, WindowsTray, fit_initial_window, normalize_window_size, show_alert_window
+from windows_shell import TaskbarIdentity, WindowResizeRedraw, WindowsTray, fit_initial_window, normalize_window_size, show_alert_window
 from windows_shell import set_startup_enabled, startup_enabled
 
 STOCK_COLUMNS = (
@@ -63,6 +65,18 @@ DEFAULTS = {
     "history_hidden_types": ["运行"],
 }
 SPEECH_RATES = {"1": 0, "1.5": 4, "2": 7}
+POPUP_BATCH_SIZE = 64
+
+
+@dataclass
+class QuoteBatch:
+    remaining: int
+    poll_cancel: threading.Event
+    cancelled: bool = False
+    retry_manual: bool | None = None
+
+    def is_set(self):
+        return self.cancelled or self.poll_cancel.is_set()
 
 
 def normalize_stock_widths(value):
@@ -234,6 +248,10 @@ class App:
         self.pending_quotes = {}
         self.messages = queue.Queue()
         self.running, self.generation = False, 0
+        self.session_since = 0
+        self.stock_since = {}
+        self.signal_since = {}
+        self.stock_by_code = {stock["code"]: stock for stock in self.config["stocks"]}
         self.timer = None
         self.auto_start_timer = None
         self.closing = False
@@ -244,7 +262,7 @@ class App:
         self.speech_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="speech")
         self.popups = []
         self.popup_timers = {}
-        self.pending_popup_events = []
+        self.pending_popup_events = deque()
         self.snapshots = {}
         self.stock_search = StockSearch(self.data_dir / "stock_catalog.json")
         self.picked_name = ""
@@ -254,6 +272,9 @@ class App:
         self.stock_table_show_timer = None
         self.stock_rows_ready = False
         self.window_size_timer = None
+        self.resize_redraw = None
+        self.resize_check = None
+        self.page_size = None
         self.window_maximized = bool(self.config["window_size"] and self.config["window_size"]["maximized"])
         try:
             self.history_store = HistoryStore(self.data_dir)
@@ -285,41 +306,50 @@ class App:
         for error in self.startup_errors:
             self.log("设置", "", "", error)
         self.root.update_idletasks()
-        self.root.bind("<Configure>", self.window_configured, add="+")
+        # A normal toplevel binding also receives configure events from every child.
+        resize_tag = "MainWindowSize"
+        self.root.bindtags((resize_tag, *self.root.bindtags()))
+        self.root.bind_class(resize_tag, "<Configure>", self.window_configured)
+        if os.name == "nt":
+            try:
+                self.resize_redraw = WindowResizeRedraw(root)
+            except OSError:
+                pass
         if self.window_maximized and os.name == "nt":
             self.root.state("zoomed")
         if auto_start:
             self.auto_start_timer = self.root.after_idle(self.start_automatically)
 
-    def validate_config(self):
-        if self.config["data_source"] != "public":
+    def validate_config(self, settings=None):
+        settings = self.config if settings is None else settings
+        if settings["data_source"] != "public":
             raise ValueError("仅支持公开行情")
         for field, minimum, maximum in (("interval", 1, 3600), ("cooldown", 0, 86400), ("duration", 3, 120)):
-            if not isinstance(self.config[field], int) or not minimum <= self.config[field] <= maximum:
+            if not isinstance(settings[field], int) or not minimum <= settings[field] <= maximum:
                 raise ValueError(f"{field} 超出范围")
-        if not isinstance(self.config["tolerance"], (int, float)) or not 0.01 <= self.config["tolerance"] <= 10:
+        if not isinstance(settings["tolerance"], (int, float)) or not 0.01 <= settings["tolerance"] <= 10:
             raise ValueError("价位阈值超出范围")
-        if not isinstance(self.config["signals"], list):
+        if not isinstance(settings["signals"], list):
             raise ValueError("信号设置格式错误")
-        if not all(isinstance(self.config[field], bool) for field in ("sound", "native", "speech")):
+        if not all(isinstance(settings[field], bool) for field in ("sound", "native", "speech")):
             raise ValueError("提醒方式设置格式错误")
-        if type(self.config["speech_volume"]) is not int or not 0 <= self.config["speech_volume"] <= 100:
+        if type(settings["speech_volume"]) is not int or not 0 <= settings["speech_volume"] <= 100:
             raise ValueError("语音音量需在 0–100 之间")
-        if self.config["speech_speed"] not in SPEECH_RATES:
+        if settings["speech_speed"] not in SPEECH_RATES:
             raise ValueError("语音倍速需为 1、1.5 或 2")
-        if self.config["popup_position"] not in ("左下角", "右下角"):
+        if settings["popup_position"] not in ("左下角", "右下角"):
             raise ValueError("弹窗位置需为左下角或右下角")
-        if not set(self.config["signals"]).issubset(self.signal_labels()):
+        if not set(settings["signals"]).issubset(self.signal_labels()):
             raise ValueError("包含未知信号")
-        if (not isinstance(self.config["history_hidden_types"], list)
-                or not all(isinstance(value, str) and value for value in self.config["history_hidden_types"])):
+        if (not isinstance(settings["history_hidden_types"], list)
+                or not all(isinstance(value, str) and value for value in settings["history_hidden_types"])):
             raise ValueError("记录类型筛选设置格式错误")
-        if type(self.config["stock_rows"]) is not int or not 3 <= self.config["stock_rows"] <= 60:
+        if type(settings["stock_rows"]) is not int or not 3 <= settings["stock_rows"] <= 60:
             raise ValueError("股票表显示行数需要在 3–60 行之间")
-        if not isinstance(self.config["stocks"], list):
+        if not isinstance(settings["stocks"], list):
             raise ValueError("股票列表格式错误")
         codes = set()
-        for stock in self.config["stocks"]:
+        for stock in settings["stocks"]:
             code = normalize_code(stock["code"])
             if code in codes or code != stock["code"] or not isinstance(stock.get("name"), str):
                 raise ValueError("股票重复或格式错误")
@@ -341,8 +371,11 @@ class App:
         self.run_label = tk.Label(header, text="● 已停止", fg=WARNING, bg=WHITE,
                                   font=("Microsoft YaHei UI", 11, "bold"))
         self.run_label.pack(side="right")
-        self.tabs = ttk.Notebook(root, style="Card.TNotebook")
-        self.tabs.pack(fill="both", expand=True)
+        self.page_area = ttk.Frame(root)
+        self.page_area.pack(fill="both", expand=True)
+        self.tabs = ttk.Notebook(self.page_area, style="Card.TNotebook")
+        self.tabs.place(x=0, y=0)
+        self.page_area.bind("<Configure>", self.fit_pages)
         self.watch_tab = ttk.Frame(self.tabs, style="Page.TFrame")
         self.signals_tab = ttk.Frame(self.tabs, style="Page.TFrame")
         self.records_tab = ttk.Frame(self.tabs, style="Page.TFrame")
@@ -359,8 +392,7 @@ class App:
         self.body_canvas.configure(yscrollcommand=body_scroll.set)
         body = ttk.Frame(self.body_canvas, padding=(18, 12), style="Page.TFrame")
         body_window = self.body_canvas.create_window((0, 0), window=body, anchor="nw")
-        body.bind("<Configure>", lambda _: self.body_canvas.configure(scrollregion=self.body_canvas.bbox("all")))
-        self.body_canvas.bind("<Configure>", lambda event: self.body_canvas.itemconfigure(body_window, width=event.width))
+        self.fit_scrolling_frame(self.body_canvas, body_window, body)
 
         def scroll_body(event):
             if self.tabs.select() != str(self.watch_tab):
@@ -535,11 +567,36 @@ class App:
         self.status_var = tk.StringVar(value="启动后自动盯盘；关闭窗口将停止监控，最小化可继续运行。")
         ttk.Label(self.watch_tab, textvariable=self.status_var, foreground=REGULAR, wraplength=1020).pack(side="bottom", fill="x", padx=18, pady=(4, 0))
 
+    def hold_resize(self):
+        if self.resize_redraw and self.resize_redraw.dragging():
+            self.resize_redraw.pause()
+            if self.resize_check is None:
+                self.resize_check = self.root.after(16, self.check_resize_end)
+            return True
+        return False
+
+    def check_resize_end(self):
+        self.resize_check = None
+        self.fit_pages()
+
+    def fit_pages(self, _event=None):
+        size = (self.page_area.winfo_width(), self.page_area.winfo_height())
+        if (self.page_size != size or (self.resize_redraw and self.resize_redraw.paused)) and self.hold_resize():
+            return
+        if size != self.page_size:
+            self.tabs.place_configure(width=size[0], height=size[1])
+            self.page_size = size
+        if self.resize_redraw:
+            self.resize_redraw.resume()
+
     def window_configured(self, event):
         if self.closing or event.widget != self.root:
             return
         state = self.root.state()
         if state == "normal" and self.root.winfo_ismapped() and event.width > 1 and event.height > 1:
+            if (event.width, event.height) == self.last_normal_size and not self.window_maximized and self.config["window_size"]:
+                return
+            self.hold_resize()
             self.last_normal_size = (event.width, event.height)
             self.window_maximized = False
         elif state == "zoomed":
@@ -554,6 +611,9 @@ class App:
         if self.window_size_timer:
             self.root.after_cancel(self.window_size_timer)
             self.window_size_timer = None
+        if self.resize_redraw and self.resize_redraw.paused:
+            self.window_size_timer = self.root.after(300, self.save_window_size)
+            return
         state = self.root.state()
         if state == "normal" and self.root.winfo_ismapped():
             self.last_normal_size = (self.root.winfo_width(), self.root.winfo_height())
@@ -632,14 +692,28 @@ class App:
         for column in range(6):
             parent.columnconfigure(column, weight=1, uniform="checks")
 
-        def resize(event):
-            # 固定六列，小窗口通过文字换行保持勾选框完整可见。
-            wrap = max(24, event.width // 6 - 40)
+        def rewrap(width):
+            wrap = max(24, width // 6 - 40)
             for check in parent.winfo_children():
                 if int(check.cget("wraplength")) != wrap:
                     check.configure(wraplength=wrap)
 
-        parent.bind("<Configure>", resize)
+        self.on_width_change(parent, rewrap)
+
+    @staticmethod
+    def on_width_change(widget, layout):
+        width = None
+        def resized(event):
+            nonlocal width
+            if event.width != width:
+                width = event.width
+                layout(width)
+
+        widget.bind("<Configure>", resized, add="+")
+
+    def fit_scrolling_frame(self, canvas, item, frame):
+        self.on_width_change(canvas, lambda width: canvas.itemconfigure(item, width=width))
+        frame.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox(item)))
 
     def checkbox(self, parent, text, variable, command=None):
         return ElementCheckbutton(parent, text=text, variable=variable,
@@ -666,9 +740,7 @@ class App:
             updated[key] = value.strip()
         else:
             updated.pop(key, None)
-        self.config["signal_aliases"] = updated
-        if not self.persist():
-            self.config["signal_aliases"] = aliases
+        if not self.save_updates(signal_aliases=updated):
             return
         self.refresh_signal_table()
         for label, check in self.history_filter_checks.items():
@@ -701,8 +773,7 @@ class App:
         canvas.configure(yscrollcommand=scrollbar.set)
         self.signal_rows = ttk.Frame(canvas)
         window = canvas.create_window((0, 0), window=self.signal_rows, anchor="nw")
-        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
-        self.signal_rows.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox("all")))
+        self.fit_scrolling_frame(canvas, window, self.signal_rows)
         self.scroll_signal_rows = lambda event: canvas.yview_scroll(-int(event.delta / 120), "units")
         canvas.bind("<MouseWheel>", self.scroll_signal_rows)
         self.refresh_signal_table()
@@ -769,14 +840,11 @@ class App:
         self.sync_select_all(self.signal_all_var, self.signal_vars)
 
     def update_imported_signals(self, entries, imports, enabled):
-        old = self.config
-        self.config = {**old, "imported_formulas": entries, "signals": enabled}
-        if not self.persist():
-            self.config = old
+        previous = self.config["signals"]
+        if not self.save_updates(imported_formulas=entries, signals=enabled):
             return False
         self.imports = imports
-        self.generation += 1
-        self.poll_cancel.set()
+        self.signals_changed(previous)
         self.refresh_signal_table()
         for label in self.signal_labels().values():
             self.add_history_filter(label)
@@ -848,12 +916,34 @@ class App:
 
     def apply_choices(self):
         self.sync_select_all(self.signal_all_var, self.signal_vars)
-        self.config["signals"] = [key for key, var in self.signal_vars.items() if var.get()]
-        self.config["sound"] = self.sound_var.get()
-        self.config["native"] = self.native_var.get()
-        self.config["speech"] = self.speech_var.get()
-        if self.persist():
+        previous = self.config["signals"]
+        enabled = [key for key, var in self.signal_vars.items() if var.get()]
+        if self.save_updates(signals=enabled, sound=self.sound_var.get(),
+                             native=self.native_var.get(), speech=self.speech_var.get()):
+            self.signals_changed(previous)
             self.status_var.set("信号及提醒方式的勾选设置已保存并生效。")
+        else:
+            for key, var in self.signal_vars.items():
+                var.set(key in previous)
+            self.sync_select_all(self.signal_all_var, self.signal_vars)
+            for key, var in (("sound", self.sound_var), ("native", self.native_var), ("speech", self.speech_var)):
+                var.set(self.config[key])
+
+    def signals_changed(self, previous):
+        enabled = set(self.config["signals"])
+        changed = enabled.symmetric_difference(previous)
+        if not changed:
+            return
+        self.generation += 1
+        for key in changed:
+            if key in enabled:
+                self.signal_since[key] = self.generation
+            else:
+                self.signal_since.pop(key, None)
+        self.pending_popup_events = deque(e for e in self.pending_popup_events if e["signal"] in enabled)
+        self.poll_cancel.set()
+        if self.running:
+            self.poll()
 
     def apply_startup_setting(self):
         enabled = self.startup_var.get()
@@ -919,32 +1009,84 @@ class App:
             self.stock_table_slot.pack_propagate(False)
             self.stock_table_panel.pack_forget()
 
-    def refresh_stocks(self):
+    def refresh_stocks(self, *, changed_only=False):
         self.stock_rows_ready = True
+        previous = self.stock_by_code
         self.stock_by_code = {stock["code"]: stock for stock in self.config["stocks"]}
-        selected = self.stocks.selection()
-        self.stocks.delete(*self.stocks.get_children())
-        self.stocks.quote_colors.clear()
-        self.stocks.sparkline_data.clear()
-        for stock in self.config["stocks"]:
+        rows = set(self.stocks.get_children())
+        removed = rows - self.stock_by_code.keys()
+        if removed:
+            self.stocks.delete(*removed)
+            for code in removed:
+                self.stocks.set_quote_color(code, None, None)
+                self.stocks.set_sparkline(code)
+        for index, stock in enumerate(self.config["stocks"]):
             code = stock["code"]
-            self.stocks.insert("", "end", iid=code, values=(code, stock["name"] or "等待行情识别", "",
-                "启用" if stock.get("enabled", True) else "暂停", "—", "—", "—", "—", "—", "—", "等待刷新",
-                self.daily_status.get(code, "等待日线刷新")))
+            enabled = stock.get("enabled", True)
+            daily = self.daily_status.get(code, "等待日线刷新") if enabled else "该股票已暂停"
+            if code in rows and changed_only:
+                old = previous[code]
+                if stock["name"] != old["name"]:
+                    cached = self.snapshots.get(code)
+                    self.stocks.set(code, "name", stock["name"] or (cached[0].name if cached else "等待行情识别"))
+                if enabled != old.get("enabled", True):
+                    self.stocks.set(code, "enabled", "启用" if enabled else "暂停")
+                    self.stocks.set(code, "status", "等待刷新" if enabled else "该股票已暂停")
+                    self.stocks.set(code, "daily", daily)
+                continue
+            values = (code, stock["name"] or "等待行情识别", "", "启用" if enabled else "暂停",
+                      "—", "—", "—", "—", "—", "—", "等待刷新" if enabled else "该股票已暂停", daily)
+            if code in rows:
+                self.stocks.item(code, values=values)
+            else:
+                self.stocks.insert("", index, iid=code, values=values)
             if code in self.snapshots:
                 self.render_snapshot(*self.snapshots[code])
-        for code in selected:
-            if self.stocks.exists(code):
-                self.stocks.selection_add(code)
         self.stocks.repaint_codes()
 
-    def persist(self):
+    def persist(self, settings=None):
         try:
-            atomic_json(self.config_path, self.config)
+            atomic_json(self.config_path, self.config if settings is None else settings)
             return True
         except OSError as error:
             messagebox.showerror("设置未保存", str(error), parent=self.root)
             return False
+
+    def save_updates(self, **updates):
+        settings = {**self.config, **updates}
+        if not self.persist(settings):
+            return False
+        self.config = settings
+        return True
+
+    def save_watchlist(self, stocks, **updates):
+        previous = {s["code"] for s in self.config["stocks"] if s.get("enabled", True)}
+        if not self.save_updates(stocks=stocks, **updates):
+            return False
+        enabled = {s["code"] for s in stocks if s.get("enabled", True)}
+        changed = previous ^ enabled
+        if changed:
+            self.generation += 1
+            for code in changed:
+                self.daily_status.pop(code, None)
+                batch = self.pending_quotes.get(code)
+                if batch:
+                    batch.cancelled = True
+                if code in enabled:
+                    self.stock_since[code] = self.generation
+                else:
+                    self.stock_since.pop(code, None)
+            self.gate.baselines.difference_update({key for key in self.gate.baselines
+                                                   if key.split(":")[-2] in changed})
+            self.pending_popup_events = deque(e for e in self.pending_popup_events if e["code"] in enabled)
+        present = {s["code"] for s in stocks}
+        for cache in (self.snapshots, self.daily_status):
+            for code in cache.keys() - present:
+                del cache[code]
+        self.refresh_stocks(changed_only=True)
+        if self.running and enabled - previous:
+            self.poll(only=enabled - previous)
+        return True
 
     def search_context(self):
         return "public", ""
@@ -967,11 +1109,9 @@ class App:
         except ValueError as error:
             messagebox.showerror("无法添加", str(error), parent=self.root)
             return
-        self.config["stocks"].append({"code": code, "name": self.name_var.get().strip(), "enabled": True})
-        self.generation += 1
-        self.poll_cancel.set()
-        self.persist()
-        self.refresh_stocks()
+        stock = {"code": code, "name": self.name_var.get().strip(), "enabled": True}
+        if not self.save_watchlist([*self.config["stocks"], stock]):
+            return
         self.code_var.set("")
         self.name_var.set("")
         self.picked_name = ""
@@ -991,12 +1131,8 @@ class App:
         root = self.choose_tdx_watchlist_root()
         if root is None:
             return
-        previous = self.config["tdx_watchlist_root"]
-        self.config["tdx_watchlist_root"] = str(root)
-        if self.persist():
+        if self.save_updates(tdx_watchlist_root=str(root)):
             self.status_var.set(f"通达信目录已保存：{root}")
-        else:
-            self.config["tdx_watchlist_root"] = previous
 
     def import_tdx_watchlist(self):
         configured = self.config["tdx_watchlist_root"]
@@ -1013,17 +1149,10 @@ class App:
         except (OSError, ValueError) as error:
             messagebox.showerror("导入失败", str(error), parent=self.root)
             return
-        previous = self.config
-        existing = {stock["code"] for stock in previous["stocks"]}
+        existing = {stock["code"] for stock in self.config["stocks"]}
         added = [{"code": code, "name": "", "enabled": True} for code in codes if code not in existing]
-        self.config = {**previous, "tdx_watchlist_root": str(root), "stocks": previous["stocks"] + added}
-        if not self.persist():
-            self.config = previous
+        if not self.save_watchlist(self.config["stocks"] + added, tdx_watchlist_root=str(root)):
             return
-        if added:
-            self.generation += 1
-            self.poll_cancel.set()
-            self.refresh_stocks()
         self.status_var.set(f"通达信自选导入完成，新增 {len(added)} 只，已存在 {len(codes) - len(added)} 只，"
                             f"跳过无效或不支持的记录 {invalid} 条。")
 
@@ -1066,36 +1195,28 @@ class App:
             except ValueError as error:
                 messagebox.showerror("无法保存", str(error), parent=window)
                 return
-            stock.update(code=new_code, name=name.get().strip())
-            self.generation += 1
-            self.poll_cancel.set()
-            self.persist()
-            self.refresh_stocks()
+            updated = {**stock, "code": new_code, "name": name.get().strip()}
+            if not self.save_watchlist([updated if s is stock else s for s in self.config["stocks"]]):
+                return
+            self.stocks.selection_set(new_code)
             window.destroy()
 
         ttk.Button(frame, text="保存", style="Accent.TButton", command=save).grid(row=2, column=1, sticky="e", pady=8)
         picker.on_submit = save
+        window.tk.call("tk::PlaceWindow", window, "widget", self.root)
         window.grab_set()
 
     def remove_stock(self):
         selected = set(self.stocks.selection())
         if not selected:
             return
-        self.config["stocks"] = [s for s in self.config["stocks"] if s["code"] not in selected]
-        self.generation += 1
-        self.poll_cancel.set()
-        self.persist()
-        self.refresh_stocks()
+        self.save_watchlist([s for s in self.config["stocks"] if s["code"] not in selected])
 
     def toggle_stock(self):
         selected = set(self.stocks.selection())
-        for stock in self.config["stocks"]:
-            if stock["code"] in selected:
-                stock["enabled"] = not stock.get("enabled", True)
-        self.generation += 1
-        self.poll_cancel.set()
-        self.persist()
-        self.refresh_stocks()
+        if selected:
+            self.save_watchlist([{**s, "enabled": not s.get("enabled", True)} if s["code"] in selected else s
+                                 for s in self.config["stocks"]])
 
     def load_formula(self):
         try:
@@ -1138,25 +1259,26 @@ class App:
         try:
             for field, var in self.setting_vars.items():
                 updates[field] = float(var.get()) if field == "tolerance" else int(var.get())
-            previous = self.config
-            self.config = {**previous, **updates}
-            try:
-                self.validate_config()
-            except (ValueError, TypeError, KeyError, OSError):
-                self.config = previous
-                raise
+            self.validate_config({**self.config, **updates})
         except (ValueError, TypeError, KeyError, OSError) as error:
             messagebox.showerror("设置有误", str(error) + "\n请检查数值设置。\n轮询：1–3600 秒；间隔：0–86400 秒；阈值：0.01–10%；弹窗：3–120 秒。", parent=self.root)
             return False
+        previous = self.config
+        old_stamp = self.formula_stamp
         if not self.load_formula():
             messagebox.showerror("公式不可用", self.formula_status.get(), parent=self.root)
             return False
-        self.generation += 1
-        self.poll_cancel.set()
-        return self.persist()
+        if not self.save_updates(**updates):
+            return False
+        if self.formula_stamp != old_stamp or any(updates[k] != previous[k] for k in ("cooldown", "tolerance")):
+            self.poll_cancel.set()
+        self.signals_changed(previous["signals"])
+        return True
 
     def save_settings(self):
         if self.read_settings():
+            if self.running:
+                self.poll()
             self.status_var.set("设置已保存并生效。")
 
     def cancel_auto_start(self):
@@ -1188,6 +1310,7 @@ class App:
             return
         if not self.running:
             self.gate.baselines.clear()
+            self.poll_cancel.set()
         self.running = True
         self.run_label.configure(text="● 正在盯盘", fg=SUCCESS)
         self.start_button.configure(text="停止盯盘", style="Danger.TButton", state="normal")
@@ -1202,6 +1325,9 @@ class App:
         self.pending_popup_events.clear()
         self.poll_cancel.set()
         self.generation += 1
+        self.session_since = self.generation
+        for batch in self.pending_quotes.values():
+            batch.retry_manual = None
         if self.timer:
             self.root.after_cancel(self.timer)
             self.timer = None
@@ -1218,10 +1344,10 @@ class App:
     def busy(self):
         return bool(self.pending_quotes or self.pending_history)
 
-    def poll(self, manual=False):
+    def poll(self, manual=False, only=None):
         if self.closing:
             return
-        if self.timer:
+        if only is None and self.timer:
             self.root.after_cancel(self.timer)
             self.timer = None
         if not self.running and not manual:
@@ -1230,6 +1356,8 @@ class App:
             now = china_now()
             resume = next_poll_open(now)
             if resume is not None:
+                if only is not None:
+                    return
                 delay = math.ceil((resume - now).total_seconds() * 1000)
                 self.timer = self.root.after(delay, self.poll)
                 self.status_var.set(f"自动轮询已暂停，将于北京时间 {resume:%m-%d %H:%M} 恢复。")
@@ -1249,17 +1377,19 @@ class App:
             self.stop()
             self.status_var.set(f"公式文件读取失败：{error}")
             return
-        codes = [s["code"] for s in self.config["stocks"] if s.get("enabled", True)]
+        codes = [s["code"] for s in self.config["stocks"]
+                 if s.get("enabled", True) and (only is None or s["code"] in only)]
         if not codes:
+            if only is not None:
+                return
             self.status_var.set("没有启用的股票。")
             if self.running:
                 self.timer = self.root.after(self.config["interval"] * 1000, self.poll)
             return
-        if self.running:
+        if self.running and only is None:
             self.timer = self.root.after(self.config["interval"] * 1000, self.poll)
         if self.poll_cancel.is_set():
             self.poll_cancel = threading.Event()
-        cancel = self.poll_cancel
         generation, formula, tolerance = self.generation, self.formula, self.config["tolerance"]
         daily_formula = self.daily_formula
         need_daily_amount = bool(GOLDEN_AMOUNT_SIGNALS.intersection(self.config["signals"]) - daily_formula.unavailable.keys())
@@ -1276,7 +1406,7 @@ class App:
         cooldown = self.config["cooldown"]
         periods = ("minute", "daily") if check_daily else ("minute",)
 
-        def read_one(code, period):
+        def read_one(code, period, cancel):
             try:
                 if cancel.is_set() or (not manual and next_poll_open(china_now()) is not None):
                     return
@@ -1294,7 +1424,9 @@ class App:
                 try:
                     result = self.formula_workers.calculate(
                         daily_formula if period == "daily" else formula,
-                        period, snapshot, tolerance, imports, enabled, context)
+                        period, snapshot, tolerance, imports, enabled, context, cancel)
+                except CancelledError:
+                    return
                 except Exception as error:
                     result = SignalResult(f"本次信号计算失败：{error}", support=math.nan, resistance=math.nan)
                     messages.put(("signal_error", generation, code, period, str(error)))
@@ -1311,12 +1443,15 @@ class App:
                 self.quote_pools[period] = ThreadPoolExecutor(
                     max_workers=default_quote_workers(), thread_name_prefix=f"{period}-quote")
         for code in codes:
-            if code in self.pending_quotes:
+            batch = self.pending_quotes.get(code)
+            if batch:
+                if batch.is_set():
+                    batch.retry_manual = manual or bool(batch.retry_manual)
                 continue
             # 分时和日线都完成后，这只股票才能参加下一轮。
-            self.pending_quotes[code] = len(periods)
+            batch = self.pending_quotes[code] = QuoteBatch(len(periods), self.poll_cancel)
             for period in periods:
-                self.quote_pools[period].submit(read_one, code, period)
+                self.quote_pools[period].submit(read_one, code, period, batch)
 
     def save_signal_state(self):
         self.state_save_timer = None
@@ -1349,6 +1484,7 @@ class App:
             return
         notifications = []
         alerts = []
+        retries = {False: set(), True: set()}
         history_changed = False
         deadline = time.monotonic() + 0.006
         delay = 10
@@ -1365,10 +1501,13 @@ class App:
                     continue
                 if kind == "done":
                     code = message[2]
-                    self.pending_quotes[code] -= 1
-                    if self.pending_quotes[code]:
+                    batch = self.pending_quotes[code]
+                    batch.remaining -= 1
+                    if batch.remaining:
                         continue
                     del self.pending_quotes[code]
+                    if batch.retry_manual is not None:
+                        retries[batch.retry_manual].add(code)
                     if self.state_save_timer is None:
                         self.state_save_timer = self.root.after(250, self.save_signal_state)
                     continue
@@ -1378,21 +1517,33 @@ class App:
                 if kind == "invalid_alert":
                     self.log("信号错误", "", "", message[2])
                     continue
-                if kind == "alert_record":
-                    record = message[2]
-                    self.render_record(record)
+                if kind == "history_record":
+                    self.render_record(message[2])
                     history_changed = True
-                    if generation == self.generation and self.running:
-                        notifications.append(record["event"])
                     continue
-                if kind == "history_failed":
-                    event, label, error = message[2:]
-                    self.status_var.set(f"后台保存提醒失败：{error}")
-                    self.log("提醒", event["code"], label, event["detail"], event["name"], event=event)
-                    if generation == self.generation and self.running:
+                if kind == "log_failed":
+                    self.show_log_failure(*message[2])
+                    continue
+                if kind == "history_pruned":
+                    self.remove_expired_rows(message[2])
+                    continue
+                if kind == "prune_error":
+                    self.status_var.set(f"清理过期日志失败：{message[2]}")
+                    continue
+                if kind == "trace_error":
+                    self.status_var.set(f"错误日志保存失败：{message[2]}")
+                    continue
+                if kind == "notify_alert":
+                    event = message[2]
+                    if self.alert_is_current(event, generation):
                         notifications.append(event)
                     continue
-                if generation != self.generation:
+                item = message[2]
+                code = item.code if kind == "snapshot" else item
+                batch = self.pending_quotes.get(code)
+                stock = self.stock_by_code.get(code)
+                if (not stock or not stock.get("enabled", True) or (batch and batch.is_set())
+                        or generation < max(self.session_since, self.stock_since.get(code, 0))):
                     continue
                 if kind == "signal_error":
                     _, _, code, period, error = message
@@ -1442,6 +1593,9 @@ class App:
                 self.store_alerts(alerts)
             if history_changed:
                 self.trim_history()
+            for manual, codes in retries.items():
+                if codes:
+                    self.poll(manual=manual, only=codes)
             self.dispatch_popups(notifications)
         except Exception as error:
             self.write_error()
@@ -1450,45 +1604,65 @@ class App:
             if not self.closing:
                 self.drain_timer = self.root.after(delay, self.drain)
 
+    def alert_is_current(self, event, generation):
+        code, signal = event["code"], event["signal"]
+        stock = self.stock_by_code.get(code)
+        return (self.running and stock and stock.get("enabled", True) and signal in self.config["signals"]
+                and generation >= max(self.session_since, self.stock_since.get(code, 0), self.signal_since.get(signal, 0)))
+
     def store_alerts(self, events):
         labels = self.signal_labels()
-        generation = self.generation
+        entries = []
+        for event in events:
+            try:
+                entry = dict(category="提醒", code=event["code"], name=event["name"], signal=labels[event["signal"]],
+                             detail=event["detail"], event=event)
+                entries.append(entry)
+                self.messages.put(("notify_alert", self.generation, event))
+            except (TypeError, KeyError) as error:
+                self.messages.put(("invalid_alert", self.generation, f"跳过无法保存的提醒：{error}"))
+        if entries:
+            self.queue_records(entries)
+
+    def queue_records(self, entries):
+        if self.history_store.memory:
+            for entry in entries:
+                try:
+                    self.render_record(self.history_store.append(**entry))
+                except (ValueError, TypeError, sqlite3.Error) as error:
+                    self.show_log_failure(entry, str(error))
+            self.trim_history()
+            return
         self.pending_history += 1
+        messages = self.messages
 
         def deliver(future):
             try:
                 for kind, payload in future.result():
-                    self.messages.put((kind, generation, payload))
+                    messages.put((kind, None, payload))
             except Exception as error:
-                for event in events:
-                    self.messages.put(("history_failed", generation, event, labels[event["signal"]], str(error)))
+                for entry in entries:
+                    messages.put(("log_failed", None, (entry, str(error))))
             finally:
-                self.messages.put(("history_done", generation))
+                messages.put(("history_done", None))
 
-        if self.history_store.memory:
-            for event in events:
-                self.messages.put(("history_failed", generation, event, labels[event["signal"]], "仅能保存在内存"))
-            self.messages.put(("history_done", generation))
-        else:
-            self.history_writer.submit(events, labels).add_done_callback(deliver)
+        self.history_writer.submit(entries).add_done_callback(deliver)
 
     def dispatch_popups(self, notifications):
         # ttk combobox dropdowns can hold a grab without a Python widget wrapper.
+        pending = self.pending_popup_events
+        pending.extend(notifications)
         if not self.root.tk.call("grab", "current", self.root._w):
             for popup in self.popups:
                 if popup.state() == "withdrawn":
                     show_alert_window(popup)
             if self.busy and time.monotonic() - self.last_popup_time < .15:
-                self.pending_popup_events.extend(notifications)
                 return
-            if self.pending_popup_events:
-                notifications = self.pending_popup_events + notifications
-                self.pending_popup_events = []
-            if notifications:
-                self.notify(notifications)
+            if pending:
+                batch = [pending.popleft() for _ in range(min(POPUP_BATCH_SIZE, len(pending)))]
+                self.notify(batch)
                 self.last_popup_time = time.monotonic()
         else:
-            self.pending_popup_events.extend(notifications)
             # 模态窗口持有 Tk 输入时，避免置顶提醒盖住它且无法点击。
             for popup in self.popups:
                 if popup.state() != "withdrawn":
@@ -1600,16 +1774,26 @@ class App:
         self.history_more.configure(state="normal" if len(records) == 500 else "disabled")
 
     def prune_history(self):
-        try:
-            cutoff = self.history_store.prune()
-            for identity, stamp in list(self.history_times.items()):
-                if stamp < cutoff:
-                    self.history.delete(identity)
-                    del self.history_times[identity]
-        except (OSError, sqlite3.Error) as error:
-            self.log("日志错误", "", "", f"清理过期记录失败：{error}")
+        messages = self.messages
+
+        def finished(future):
+            try:
+                messages.put(("history_pruned", None, future.result()))
+            except Exception as error:
+                messages.put(("prune_error", None, str(error)))
+
+        if self.history_store.memory:
+            self.remove_expired_rows(self.history_store.prune())
+        else:
+            self.history_writer.prune().add_done_callback(finished)
         if not self.closing:
             self.history_timer = self.root.after(60_000, self.prune_history)
+
+    def remove_expired_rows(self, cutoff):
+        for identity, stamp in list(self.history_times.items()):
+            if stamp < cutoff:
+                self.history.delete(identity)
+                del self.history_times[identity]
 
     def trim_history(self):
         if len(self.history_times) <= self.history_page_limit:
@@ -1627,20 +1811,17 @@ class App:
             self.history_more.configure(state="normal")
 
     def log(self, category, code, signal, detail, name="", *, event=None):
-        signal = canonical_signal_label(signal)
-        self.add_history_filter(signal or category)
-        try:
-            record = self.history_store.append(category, code, signal, detail, name, event=event)
-            self.render_record(record)
-            self.trim_history()
-        except (OSError, sqlite3.Error) as error:
-            # 不递归写日志；保留界面提示，避免磁盘故障让盯盘线程停止。
-            self.status_var.set(f"日志保存失败：{error}")
-            if (self.history_filter_vars[signal or category].get()
-                    and self.history_store.matches_stock({"code": code, "name": name},
-                                                         self.history_stock_query, self.history_stock_codes)):
-                self.history.insert("", 0, values=(china_now().strftime("%Y-%m-%d %H:%M:%S"),
-                    f"{code} {name}".strip(), self.display_signal(signal or category, event), f"{detail}（日志保存失败：{error}）"))
+        self.queue_records([dict(category=category, code=code, signal=signal, detail=detail, name=name, event=event)])
+
+    def show_log_failure(self, entry, error):
+        self.status_var.set(f"日志保存失败：{error}")
+        label = canonical_signal_label(entry["signal"] or entry["category"])
+        self.add_history_filter(label)
+        if self.history_filter_vars[label].get() and self.history_store.matches_stock(
+                entry, self.history_stock_query, self.history_stock_codes):
+            self.history.insert("", 0, values=(china_now().strftime("%Y-%m-%d %H:%M:%S"),
+                f"{entry['code']} {entry['name']}".strip(), self.display_signal(label, entry.get("event")),
+                f"{entry['detail']}（日志保存失败：{error}）"))
 
     def show_record(self, _=None):
         selected = self.history.selection()
@@ -1835,9 +2016,14 @@ class App:
         if os.name == "nt":
             os.startfile(self.data_dir)
 
-    def write_error(self):
-        with (self.data_dir / "errors.log").open("a", encoding="utf-8") as output:
-            output.write(f"\n{china_now().isoformat()}\n{traceback.format_exc()}")
+    def write_error(self, detail=None):
+        messages = self.messages
+        def finished(future):
+            if (error := future.exception()) is not None:
+                messages.put(("trace_error", None, str(error)))
+
+        text = f"\n{china_now().isoformat()}\n{detail or traceback.format_exc()}"
+        self.history_writer.append_error(text).add_done_callback(finished)
 
     def hide_to_tray(self):
         if self.closing:
@@ -1867,6 +2053,11 @@ class App:
     def close(self):
         if self.closing:
             return
+        if self.resize_check is not None:
+            self.root.after_cancel(self.resize_check)
+            self.resize_check = None
+        if self.resize_redraw:
+            self.resize_redraw.resume()
         self.save_window_size()
         self.radar.close()
         if self.history_search_timer:
@@ -1944,8 +2135,7 @@ def main():
     app = App(root)
 
     def callback_error(*args):
-        with (app.data_dir / "errors.log").open("a", encoding="utf-8") as output:
-            output.write("".join(traceback.format_exception(*args)))
+        app.write_error("".join(traceback.format_exception(*args)))
         sys.excepthook(*args)
         messagebox.showerror("运行错误", str(args[1]), parent=root)
 

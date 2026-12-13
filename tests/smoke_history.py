@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import App, DEFAULTS
 from engine import atomic_json, china_now
 from history_store import HistoryStore
+from smoke_sources import pump
 
 
 def smoke():
@@ -35,12 +36,14 @@ def smoke():
             assert len(app.history.get_children()) == 1, "默认应跳过运行日志并读取较早的真实信号"
             assert not app.popups
             app.log("运行", "", "", "默认隐藏的新运行记录")
+            pump(root, lambda: not app.pending_history)
             assert len(app.history.get_children()) == 1
             assert any(row["detail"] == "默认隐藏的新运行记录" for row in app.history_store.load())
             app.history_filter_checks["运行"].invoke()
             assert len(app.history.get_children()) == 500
             assert not app.history_more.instate(["disabled"])
             app.log("运行", "", "", "最新运行记录")
+            pump(root, lambda: not app.pending_history)
             assert len(app.history.get_children()) == 500, "实时日志不应无限增加界面行数"
             app.history_more.invoke()
             app.history_more.invoke()
@@ -55,12 +58,14 @@ def smoke():
             app.render_record(expired)
             root.after_cancel(app.history_timer)
             app.prune_history()
+            pump(root, lambda: not app.history.exists(f"log-{expired['id']}"))
             assert not app.history.exists(f"log-{expired['id']}")
             app.history_filter_checks["运行"].invoke()
             app.history_filter_checks["吸筹"].invoke()
             assert all(app.history.item(row, "values")[2] not in ("运行", "吸筹") for row in app.history.get_children())
             app.log("提醒", "sh600000", "吸筹", "新信号也应按筛选隐藏")
             app.log("运行错误", "", "", "运行错误应继续显示")
+            pump(root, lambda: not app.pending_history)
             assert any(app.history.item(row, "values")[2] == "运行错误" for row in app.history.get_children())
         finally:
             app.close()

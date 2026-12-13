@@ -81,6 +81,18 @@ def smoke():
             app.refresh_stocks()
             root.update()
             assert chart.find_withtag("trace"), "重绘股票列表应恢复缓存简图"
+            peak_visible = 0
+            for step in range(21):
+                tree.yview_moveto(step / 20)
+                root.update()
+                peak_visible = max(peak_visible, len(tree.visible_rows()))
+                assert len(tree.sparkline_views) <= 2 * peak_visible
+                assert len(tree.code_labels) <= 2 * peak_visible
+            assert not chart.winfo_exists()
+            tree.yview_moveto(0)
+            root.update()
+            chart = tree.sparkline_views[snapshot.code]
+            assert chart.find_withtag("trace")
             app.messages.put(("error", app.generation, snapshot.code, "模拟行情失败"))
             pump(root, lambda: snapshot.code not in app.snapshots)
             root.update()

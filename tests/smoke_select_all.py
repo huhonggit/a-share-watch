@@ -8,6 +8,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import App, DEFAULTS
 from engine import atomic_json
+from smoke_sources import pump
 
 
 def smoke():
@@ -30,6 +31,7 @@ def smoke():
             assert app.config["signals"] == [] and not app.sound_var.get() and not app.native_var.get()
             app.log("运行", "", "", "全选测试运行记录")
             app.log("提醒", "sh600000", "庄", "全选测试信号", "测试股票")
+            pump(root, lambda: not app.pending_history)
             app.history_all_check.invoke()
             assert app.history_all_var.get() == 1 and all(var.get() for var in app.history_filter_vars.values())
             assert any(app.history.set(row, "signal") == "运行" for row in app.history.get_children())

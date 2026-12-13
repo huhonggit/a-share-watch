@@ -2,9 +2,10 @@ import queue
 import time
 import unittest
 from types import SimpleNamespace
+from threading import Event
 from unittest.mock import Mock, patch
 
-from app import App
+from app import App, QuoteBatch
 
 
 class QuoteDrainTests(unittest.TestCase):
@@ -24,7 +25,7 @@ class QuoteDrainTests(unittest.TestCase):
 
     def test_burst_yields_and_schedules_only_one_state_write(self):
         messages = queue.Queue()
-        pending = {str(index): 1 for index in range(80)}
+        pending = {str(index): QuoteBatch(1, Event()) for index in range(80)}
         for code in pending:
             messages.put(("done", 0, code))
         app = SimpleNamespace(closing=False, messages=messages, pending_quotes=pending,

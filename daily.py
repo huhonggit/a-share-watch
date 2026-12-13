@@ -6,6 +6,8 @@ import http.client
 import math
 import re
 import time
+from threading import Lock
+from weakref import WeakValueDictionary
 from urllib.parse import urlencode
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -311,10 +313,29 @@ class DailyProvider:
         self.cache = {}
         self.amount_attempts = {}
         self.average_attempts = {}
+        self._guard = Lock()
+        self._active = WeakValueDictionary()
+        self._next_prune = time.monotonic() + 60
 
     def get(self, code, source="public", *, include_amount=False, include_average=False):
         if source != "public":
             raise ValueError("仅支持公开日线行情")
+        with self._guard:
+            now = time.monotonic()
+            if now >= self._next_prune:
+                self._next_prune = now + 60
+                for old_code, (stamp, _) in self.cache.copy().items():
+                    if now - stamp > 300 and old_code not in self._active:
+                        self.cache.pop(old_code)
+                        self.amount_attempts.pop(old_code, None)
+                        self.average_attempts.pop(old_code, None)
+            lock = self._active.get(code)
+            if lock is None:
+                lock = self._active[code] = Lock()
+        with lock:
+            return self._get(code, include_amount, include_average)
+
+    def _get(self, code, include_amount, include_average):
         stamp, snapshot = self.cache.get(code, (0, None))
         if snapshot is None or time.monotonic() - stamp >= 60:
             snapshot = fetch_daily_snapshot(code)

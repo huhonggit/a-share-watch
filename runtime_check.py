@@ -568,6 +568,7 @@ def run_self_test(report_path):
                     "日线信号勾选项异常")
             report["checks"]["golden_daily_signals_only"] = True
             app.log("运行", "sz000628", "", "独立 EXE 日志恢复自检")
+            wait_for_refresh()
             require(not app.history_filter_vars["运行"].get()
                     and all(app.history.item(row, "values")[2] != "运行" for row in app.history.get_children()),
                     "运行类型未默认隐藏")
@@ -587,6 +588,7 @@ def run_self_test(report_path):
             report["checks"]["persistent_signal_and_runtime_history"] = True
             app.log("提醒", "sh688172", "庄", "股票搜索自检", "芯片观察备注")
             app.log("提醒", "sz000628", "庄", "其它股票记录自检", "高新发展")
+            wait_for_refresh()
             for query in ("688172", "燕东微", "ydw", "观察备注"):
                 app.history_search_var.set(query)
                 app.history_search_button.invoke()

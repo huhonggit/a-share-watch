@@ -1,6 +1,7 @@
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from threading import Event
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -28,6 +29,30 @@ def wait_for_release(directory):
 
 
 class FormulaWorkerTests(unittest.TestCase):
+    def test_cancelled_waiter_releases_caller_before_active_job_finishes(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory)
+            workers = FormulaWorkers(path, 1)
+            cancel = Event()
+            try:
+                with ThreadPoolExecutor(2) as callers:
+                    active = callers.submit(workers.run, wait_for_release, directory)
+                    try:
+                        deadline = time.monotonic() + 10
+                        while not (path / "ready").exists() and time.monotonic() < deadline:
+                            time.sleep(.01)
+                        self.assertTrue((path / "ready").exists())
+                        waiting = callers.submit(workers.run, os.getpid, cancel=cancel)
+                        cancel.set()
+                        with self.assertRaises(CancelledError):
+                            waiting.result(timeout=2)
+                        self.assertFalse(active.done())
+                    finally:
+                        (path / "release").touch()
+                    self.assertEqual(active.result(timeout=5), workers.run(os.getpid))
+            finally:
+                workers.close()
+
     def test_crash_does_not_cancel_other_active_or_subsequent_jobs(self):
         with TemporaryDirectory() as directory:
             path = Path(directory)

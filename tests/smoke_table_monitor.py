@@ -34,6 +34,7 @@ def smoke():
             assert style.lookup("Danger.TButton", "background") == DANGER
             for index in range(70):
                 app.log("提醒", "sh600000", "吸筹", f"测试信号 {index}", "测试股票")
+            pump(root, lambda: not app.pending_history)
             for tab, table in ((app.watch_tab, app.stocks), (app.records_tab, app.history)):
                 app.tabs.select(tab)
                 root.update()

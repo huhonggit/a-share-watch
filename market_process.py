@@ -9,14 +9,22 @@ from formula_workers import install_worker_logging
 
 
 class MarketData(DailyProvider):
-    minute = staticmethod(fetch_snapshot)
+    def request(self, method, code, options):
+        try:
+            if method == "minute":
+                return fetch_snapshot(code)
+            return self.get(code, **options)
+        except (EOFError, BrokenPipeError, ConnectionResetError) as error:
+            # Manager proxies re-raise remote exceptions in the client. Distinguish
+            # an upstream disconnect from losing the IPC connection to this process.
+            raise OSError(f"行情数据源连接中断：{error}") from error
 
 
 class MarketManager(BaseManager):
     pass
 
 
-MarketManager.register("MarketData", MarketData, exposed=("minute", "get"))
+MarketManager.register("MarketData", MarketData, exposed=("request",))
 
 
 class MarketClient:
@@ -42,7 +50,7 @@ class MarketClient:
                 self.manager = manager
             proxy = self.proxy
         try:
-            return getattr(proxy, method)(code, **options)
+            return proxy.request(method, code, options)
         except (EOFError, BrokenPipeError, ConnectionResetError):
             with self.lock:
                 if self.proxy is proxy:

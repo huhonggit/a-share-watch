@@ -179,6 +179,44 @@ def fit_initial_window(root, saved_size=None):
     return width, height
 
 
+class WindowResizeRedraw:
+    """Suspend this Tk client's paint while Windows runs its native move/size loop."""
+    def __init__(self, root):
+        from ctypes import wintypes as w
+
+        class GUIThreadInfo(ctypes.Structure):
+            _fields_ = [("size", w.DWORD), ("flags", w.DWORD),
+                        ("active", w.HWND), ("focus", w.HWND), ("capture", w.HWND),
+                        ("menu", w.HWND), ("move_size", w.HWND), ("caret", w.HWND),
+                        ("caret_rect", w.RECT)]
+
+        self.user = ctypes.WinDLL("user32")
+        self.user.GetParent.argtypes, self.user.GetParent.restype = [w.HWND], w.HWND
+        self.user.GetGUIThreadInfo.argtypes = [w.DWORD, ctypes.POINTER(GUIThreadInfo)]
+        self.user.SendMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
+        self.user.SendMessageW.restype = ctypes.c_ssize_t
+        self.user.RedrawWindow.argtypes = [w.HWND, ctypes.c_void_p, w.HANDLE, w.UINT]
+        self.client = root.winfo_id()
+        self.frame = self.user.GetParent(self.client)
+        self.info = GUIThreadInfo(size=ctypes.sizeof(GUIThreadInfo))
+        self.paused = False
+
+    def dragging(self):
+        return (self.user.GetGUIThreadInfo(0, ctypes.byref(self.info))
+                and self.info.flags & 2 and self.info.move_size == self.frame)
+
+    def pause(self):
+        if not self.paused:
+            self.user.SendMessageW(self.client, 0x000B, 0, 0)  # WM_SETREDRAW
+            self.paused = True
+
+    def resume(self):
+        if self.paused:
+            self.paused = False
+            self.user.SendMessageW(self.client, 0x000B, 1, 0)
+            self.user.RedrawWindow(self.client, None, None, 0x0485)  # invalidate frame and children
+
+
 class WindowsTray:
     CALLBACK = 0x8001
     SHOW, EXIT, MENU, RESTORE_ICON = 1, 2, 3, 4

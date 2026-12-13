@@ -5,7 +5,9 @@ import hashlib
 import json
 import re
 import sqlite3
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
+from queue import Empty, SimpleQueue
+from threading import Lock, Thread
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -168,35 +170,105 @@ class HistoryStore:
 
 
 class AlertHistoryWriter:
-    """Commit accepted alert batches in order using a connection owned by the writer."""
+    """One FIFO for log batches, retention and state saves. Only the consumer opens SQLite."""
     def __init__(self, directory):
         self.directory = directory
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="alert-history")
+        self.queue = SimpleQueue()
+        self.lock = Lock()
+        self.closed = False
         self.store = None
+        self.thread = Thread(target=self._run, name="alert-history", daemon=True)
+        self.thread.start()
 
-    def submit(self, events, labels):
-        return self.executor.submit(self._append, events, labels)
+    def _enqueue(self, operation, data):
+        future = Future()
+        with self.lock:
+            if self.closed:
+                raise RuntimeError("日志写入队列已关闭")
+            future.set_running_or_notify_cancel()
+            self.queue.put((operation, data, future))
+        return future
+
+    def submit(self, entries):
+        return self._enqueue("records", (entries, china_now()))
 
     def save_state(self, path, state):
-        return self.executor.submit(atomic_json, path, state)
+        return self._enqueue("state", (path, state))
 
-    def _append(self, events, labels):
+    def prune(self):
+        return self._enqueue("prune", None)
+
+    def append_error(self, text):
+        return self._enqueue("trace", text)
+
+    def _database(self):
         if self.store is None:
             self.store = HistoryStore(self.directory)
-        result = []
-        with self.store.connection:
-            for event in events:
-                try:
-                    record = self.store.append("提醒", event["code"], labels[event["signal"]], event["detail"],
-                                               event["name"], event=event, commit=False)
-                    result.append(("alert_record", record))
-                except (KeyError, ValueError, TypeError, sqlite3.DataError, sqlite3.IntegrityError) as error:
-                    result.append(("invalid_alert", f"跳过无法保存的提醒：{error}"))
-        return result
+        return self.store
 
-    def close(self):
-        def close_store():
+    def _write_records(self, jobs):
+        try:
+            store = self._database()
+            results = []
+            with store.connection:
+                for _, (entries, stamp), _ in jobs:
+                    records = []
+                    for entry in entries:
+                        try:
+                            record = store.append(**entry, now=stamp, commit=False)
+                            records.append(("history_record", record))
+                        except (ValueError, TypeError, OverflowError, RecursionError,
+                                sqlite3.DataError, sqlite3.IntegrityError) as error:
+                            records.append(("log_failed", (entry, str(error))))
+                    results.append(records)
+        except Exception as error:
+            for _, _, future in jobs:
+                future.set_exception(error)
+        else:
+            for (_, _, future), records in zip(jobs, results):
+                future.set_result(records)
+
+    def _run(self):
+        job = self.queue.get()
+        try:
+            while job is not None:
+                operation, data, future = job
+                if operation == "records":
+                    jobs = [job]
+                    # Group adjacent producers into one transaction; state and prune are FIFO barriers.
+                    while len(jobs) < 64:
+                        try:
+                            job = self.queue.get_nowait()
+                        except Empty:
+                            break
+                        if job is None or job[0] != "records":
+                            break
+                        jobs.append(job)
+                    self._write_records(jobs)
+                    if job is None or job[0] != "records":
+                        continue
+                else:
+                    try:
+                        result = None
+                        if operation == "state":
+                            atomic_json(*data)
+                        elif operation == "trace":
+                            with (self.directory / "errors.log").open("a", encoding="utf-8") as output:
+                                output.write(data)
+                        else:
+                            result = self._database().prune()
+                    except Exception as error:
+                        future.set_exception(error)
+                    else:
+                        future.set_result(result)
+                job = self.queue.get()
+        finally:
             if self.store is not None:
                 self.store.close()
-        self.executor.submit(close_store)
-        self.executor.shutdown(wait=True)
+
+    def close(self):
+        with self.lock:
+            if not self.closed:
+                self.closed = True
+                self.queue.put(None)
+        self.thread.join()

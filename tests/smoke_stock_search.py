@@ -72,9 +72,17 @@ def smoke():
                 assert not picker.results
                 assert picker.popup.state() == "withdrawn"
                 app.stocks.selection_set("sz000628")
+                root.geometry("960x620+95+65")
+                root.update()
                 app.edit_stock()
                 edit = next(window for window in root.winfo_children()
                             if isinstance(window, tk.Toplevel) and window.title() == "编辑盯盘股票")
+                root.update()
+                expected_x = root.winfo_rootx() + (root.winfo_width() - edit.winfo_width()) // 2
+                expected_y = root.winfo_rooty() + (root.winfo_height() - edit.winfo_height()) // 2
+                # Compare the dialog frame origin, allowing for native window decorations.
+                assert abs(edit.winfo_x() - expected_x) <= 16, (edit.winfo_x(), expected_x)
+                assert abs(edit.winfo_y() - expected_y) <= 40, (edit.winfo_y(), expected_y)
                 edit_picker = next(child for frame in edit.winfo_children() for child in frame.winfo_children()
                                    if isinstance(child, StockPicker))
                 edit_picker.entry.focus_force()

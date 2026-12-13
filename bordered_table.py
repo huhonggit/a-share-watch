@@ -13,11 +13,12 @@ class BorderedTreeview(ttk.Treeview):
         self._grid_boxes = []
         self._last_border_press = None
         self._scroll_callbacks = {}
+        self._scroll_ranges = {}
         self._grid_ready = False
         super().__init__(master, **kwargs)
         self._grid_ready = True
         self.configure(**{axis + "scrollcommand": callback for axis, callback in scroll.items()})
-        for event in ("<Configure>", "<Expose>", "<Map>", "<B1-Motion>", "<ButtonRelease-1>"):
+        for event in ("<Configure>", "<Map>", "<B1-Motion>", "<ButtonRelease-1>"):
             self.bind(event, lambda _: self.redraw_borders(), add="+")
         self.bind("<Destroy>", self._destroy_borders, add="+")
 
@@ -29,6 +30,7 @@ class BorderedTreeview(ttk.Treeview):
             for axis in ("x", "y"):
                 key = axis + "scrollcommand"
                 if key in kwargs:
+                    self._scroll_ranges.pop(axis, None)
                     self._scroll_callbacks[axis] = kwargs[key]
                     kwargs[key] = lambda *args, axis=axis: self._scrolled(axis, args)
         return super().configure(cnf, **kwargs)
@@ -36,6 +38,9 @@ class BorderedTreeview(ttk.Treeview):
     config = configure
 
     def _scrolled(self, axis, args):
+        if self._scroll_ranges.get(axis) == args:
+            return
+        self._scroll_ranges[axis] = args
         self.redraw_borders()
         callback = self._scroll_callbacks.get(axis)
         if callable(callback):
@@ -91,8 +96,11 @@ class BorderedTreeview(ttk.Treeview):
                             boxes.append((x, top, 1, max(1, bottom - top)))
         if boxes == self._grid_boxes:
             return
+        previous = self._grid_boxes
         self._grid_boxes = boxes
         for index, box in enumerate(boxes):
+            if index < len(previous) and box == previous[index]:
+                continue
             if index == len(self._grid_lines):
                 line = tk.Frame(self, background=BORDER, borderwidth=0, takefocus=False)
                 for sequence in ("<ButtonPress-1>", "<ButtonRelease-1>", "<B1-Motion>", "<MouseWheel>", "<Button-3>"):
@@ -101,7 +109,7 @@ class BorderedTreeview(ttk.Treeview):
             line = self._grid_lines[index]
             line.place(x=box[0], y=box[1], width=box[2], height=box[3])
             line.lift()
-        for line in self._grid_lines[len(boxes):]:
+        for line in self._grid_lines[len(boxes):len(previous)]:
             line.place_forget()
 
     def _relay_border(self, event, sequence):
