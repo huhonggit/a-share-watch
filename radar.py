@@ -18,6 +18,18 @@ from windows_shell import normalize_window_size
 RADAR_RESOURCE = "大单雷达功能加强整合版.html"
 
 
+def radar_html(data_dir):
+    from stock_search import StockSearch
+    search = StockSearch(data_dir / "stock_catalog.json")
+    pinyin = json.loads(resource_path("stock_pinyin.json").read_text(encoding="utf-8"))
+    rows = [[s.code, s.name, s.initials.lower(), pinyin.get(s.name, "")]
+            for s in {**search.bundled, **search.cached}.values()]
+    catalog = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+    page = resource_path(RADAR_RESOURCE).read_text(encoding="utf-8")
+    return page.replace('<script id="stockCatalog" type="application/json">',
+                        '<script id="stockCatalog" type="application/json">' + catalog, 1)
+
+
 def write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -170,7 +182,7 @@ def run_radar(code, data_dir, session=None, parent_pid=None, test_report=None):
     # pythonnet 的 WinForms 类型在显式引用程序集之后才可导入。
     area = Screen.PrimaryScreen.WorkingArea
     size = radar_size(data_dir, (area.Width, area.Height))
-    window = webview.create_window(f"大单雷达 · {code}", html=resource_path(RADAR_RESOURCE).read_text(encoding="utf-8"),
+    window = webview.create_window(f"大单雷达 · {code}", html=radar_html(data_dir),
                                   width=size["width"], height=size["height"], resizable=True,
                                   min_size=(min(640, area.Width), min(400, area.Height)),
                                   maximized=size["maximized"], background_color="#0d0d0d", text_select=True)
@@ -373,6 +385,29 @@ def run_radar(code, data_dir, session=None, parent_pid=None, test_report=None):
             time.sleep(1.2)
             stopped = page_state()
             assert not stopped["enabled"] and stopped["queries"] == cleared["queries"] and stopped["rows"] == 0, stopped
+            search_test = window.evaluate_js("""(() => {
+                const input=document.getElementById('codeInput'), list=document.getElementById('stockOptions');
+                const type=value=>{input.focus();input.value=value;input.dispatchEvent(new Event('input'))};
+                const key=value=>input.dispatchEvent(new KeyboardEvent('keydown',{key:value}));
+                type('GZMT');
+                const initials=list.firstElementChild?.dataset.code;
+                type('guizhoumaotai');
+                key('Enter');
+                const full=STOCK;
+                type('60051');
+                key('ArrowDown');
+                const selected=list.querySelector('[aria-selected=true]')?.dataset.code;
+                key('Enter');
+                const keyboard=selected===STOCK;
+                type('平安银行');
+                list.firstElementChild.click();
+                const click=STOCK;
+                type('no-such-stock');key('Enter');
+                return {initials,full,keyboard,click,noMatch:STOCK===click && list.hidden};
+            })()""")
+            assert search_test == dict(initials="600519", full="600519", keyboard=True,
+                                       click="000001", noMatch=True), search_test
+            result["stock_search"] = search_test
             window.evaluate_js(query_script(code))
             wait_page(lambda state: not state["busy"] and state["rows"] == 1)
             result["automatic_refresh"] = {"interval_ms": 1000, "repeated_requests": True,

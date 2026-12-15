@@ -9,6 +9,14 @@ from engine import atomic_json
 from stock_search import MARKETS, read_tnf
 
 
+def write_pinyin_index(resources, names):
+    # Only catalog maintainers need pypinyin (0.55.0). The app uses the saved index.
+    from pypinyin import lazy_pinyin
+    atomic_json(resources / "stock_pinyin.json", {
+        name: "".join(lazy_pinyin(name)).casefold() for name in sorted(set(names))
+    })
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("directory", type=Path, help="包含 shs.tnf / szs.tnf / bjs.tnf 的 hq_cache 目录")
@@ -26,6 +34,7 @@ def main():
     if not stocks:
         parser.error("目录中没有有效 A 股股票记录")
     resources = Path(__file__).resolve().parent / "resources"
+    write_pinyin_index(resources, (stock.name for stock in stocks.values()))
     atomic_json(resources / "stock_catalog.json", [asdict(stocks[code]) for code in sorted(stocks)])
     atomic_json(resources / "stock_catalog_info.json", {
         "built_at": datetime.now().astimezone().isoformat(), "count": len(stocks), "markets": counts,

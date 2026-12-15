@@ -46,6 +46,12 @@ html::-webkit-scrollbar-thumb:hover,body::-webkit-scrollbar-thumb:hover,
   padding:4px 12px;margin-right:8px;cursor:pointer;font-size:12px;}
 #bar button:hover{color:var(--gold);border-color:#6b5b00;}
 #bar button.primary{background:var(--active);color:#fff;border-color:#a11;}
+.stock-search{position:relative}
+#bar #codeInput{width:168px}
+#stockOptions{position:absolute;top:100%;left:0;z-index:100;width:250px;
+  max-height:270px;overflow-y:auto;background:#161616;border:1px solid #444;border-radius:3px}
+#stockOptions [role=option]{padding:4px 8px;cursor:pointer}
+#stockOptions [aria-selected=true],#stockOptions [role=option]:hover{background:#363636;color:var(--gold)}
 #bar button.on{background:var(--view-red);color:#fff;border-color:#ff4d4d;}
 /* 三个视图按钮激活态：大红底(#e60012)，白字、亮红边框；提高特异性确保覆盖 #bar button.on 通用规则 */
 #bar button.on#btnStatToggle,#bar button.on#btnChart,#bar button.on#btnLhb{background:var(--view-red);color:#fff;border-color:#ff4d4d;}
@@ -281,7 +287,11 @@ h1 .lk:hover{color:#fff;border-bottom-color:#fff;}
 <body>
 
 <div id="bar">
-  <input type="text" id="codeInput" value="002425" maxlength="6" placeholder="股票代码">
+  <div class="stock-search">
+    <input type="text" id="codeInput" value="002425" maxlength="64" placeholder="代码 / 名称 / 拼音" aria-label="搜索股票" role="combobox" aria-autocomplete="list" aria-controls="stockOptions" aria-expanded="false" autocomplete="off">
+    <div id="stockOptions" role="listbox" aria-label="匹配股票" hidden></div>
+  </div>
+  <script id="stockCatalog" type="application/json"></script>
   <button class="primary" id="btnQuery">查询当日大单</button>
   <button id="btnImport">导入真实数据</button>
   <button id="btnClear">清空</button>
@@ -1526,7 +1536,68 @@ function loadLhb(code,date){
     STAT_MIN = parseInt(this.value,10) || 0;
     renderStat();
   };
-  document.getElementById('btnQuery').onclick = query;
+  const input = document.getElementById('codeInput');
+  const options = document.getElementById('stockOptions');
+  const catalog = JSON.parse(document.getElementById('stockCatalog').textContent || '[]');
+  let active = 0;
+  function matches(value){
+    const term = value.trim().toLowerCase();
+    if(!term) return [];
+    const ranked = [];
+    for(const row of catalog){
+      const fields = [row[0], row[0].slice(2), row[1].toLowerCase(), row[2], row[3]];
+      const rank = fields.includes(term) ? 0 : fields.some(s=>s.startsWith(term)) ? 1 :
+                   fields.some(s=>s.includes(term)) ? 2 : -1;
+      if(rank >= 0) ranked.push({row, rank});
+    }
+    return ranked.sort((a,b)=>a.rank-b.rank || a.row[0].localeCompare(b.row[0])).slice(0,12);
+  }
+  function hideOptions(){
+    options.hidden = true;
+    input.setAttribute('aria-expanded','false');
+    input.removeAttribute('aria-activedescendant');
+  }
+  function highlight(index){
+    active = index;
+    Array.from(options.children).forEach((item,i)=>item.setAttribute('aria-selected',String(i===active)));
+    const item = options.children[index];
+    input.setAttribute('aria-activedescendant',item.id);
+    item.scrollIntoView({block:'nearest'});
+  }
+  function choose(code){
+    input.value = code;
+    hideOptions();
+    query();
+  }
+  function suggest(){
+    options.replaceChildren();
+    for(const {row} of matches(input.value)){
+      const item = document.createElement('div');
+      item.id = 'stockOption'+options.childElementCount;
+      item.setAttribute('role','option');
+      item.dataset.code = row[0].slice(2);
+      item.textContent = row[0].toUpperCase()+'　'+row[1];
+      item.onmousedown = e=>e.preventDefault();
+      item.onclick = ()=>choose(item.dataset.code);
+      options.appendChild(item);
+    }
+    if(!options.childElementCount || document.activeElement !== input){hideOptions();return;}
+    options.hidden = false;
+    input.setAttribute('aria-expanded','true');
+    highlight(0);
+  }
+  function submitStock(){
+    const text = input.value.trim();
+    if(/^\d{6}$/.test(text)){choose(text);return;}
+    const selected = !options.hidden && options.children[active];
+    const code = selected ? selected.dataset.code : matches(text)[0]?.row[0].slice(2);
+    if(code) choose(code);
+    else setStatus('未找到匹配股票，请输入代码、名称或拼音');
+  }
+  input.addEventListener('input',suggest);
+  input.addEventListener('blur',hideOptions);
+  document.getElementById('btnQuery').onmousedown = e=>e.preventDefault();
+  document.getElementById('btnQuery').onclick = submitStock;
   document.getElementById('btnImport').onclick = openImport;
     document.getElementById('btnClear').onclick = function(){
     pauseRadarRefresh();
@@ -1540,8 +1611,15 @@ function loadLhb(code,date){
   var btnSrc = document.getElementById('btnSrc');
   btnSrc.classList.toggle('on', SRC_SHOW);
   btnSrc.onclick = toggleSource;
-  document.getElementById('codeInput').addEventListener('keydown', function(e){
-    if(e.key==='Enter') query();
+  input.addEventListener('keydown', function(e){
+    if(e.isComposing || e.keyCode===229) return;
+    if(e.key==='Escape'){hideOptions();return;}
+    if(e.key==='Enter'){e.preventDefault();submitStock();return;}
+    if(e.key==='ArrowDown' || e.key==='ArrowUp'){
+      e.preventDefault();
+      if(options.hidden){suggest();return;}
+      highlight(Math.max(0,Math.min(options.childElementCount-1,active+(e.key==='ArrowDown'?1:-1))));
+    }
   });
 
   /* ---- 方向②：本页 → 通达信（推送） ---- */
