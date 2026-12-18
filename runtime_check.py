@@ -430,7 +430,8 @@ def run_self_test(report_path):
                 root.update()
                 chart = app.stocks.sparkline_views["sz000628"]
                 require(chart.winfo_ismapped() and bool(chart.find_withtag("trace")), "分时简图未绘制")
-                require(app.stocks["columns"][2] == "sparkline" and app.stocks.bbox("sz000628")[3] == STOCK_ROW_HEIGHT,
+                require(app.stocks["columns"][:4] == ("short_term", "code", "name", "sparkline")
+                        and app.stocks.bbox("sz000628")[3] == STOCK_ROW_HEIGHT,
                         "分时简图列位置或股票行高度错误")
                 require(all(app.stocks.quote_labels[("sz000628", column)].cget("fg") == color
                             for column in ("price", "change")), "价格和当日涨幅未按昨收着色")
@@ -635,6 +636,16 @@ def run_self_test(report_path):
                 require(all(path.resolve().is_relative_to(bundle) for path in app.formula_paths + app.daily_paths),
                         "隔离自检意外依赖了外部公式")
                 report["checks"]["embedded_python_and_tk"] = True
+            app.tabs.select(app.watch_tab)
+            root.update()
+            check = app.stocks.quote_labels["sz000628", "short_term"]
+            with patch.object(app.radar, "open") as open_radar:
+                check.event_generate("<ButtonPress-1>", x=20, y=10, time=12000)
+                check.event_generate("<ButtonRelease-1>", x=20, y=10, time=12030)
+                root.update()
+                require(not open_radar.called and app.stocks.set("sz000628", "short_term"), "短线股票勾选失败")
+            row = app.signal_checks["dealer"].grid_info()["row"]
+            app.signal_rows.grid_slaves(row=row, column=2)[0].invoke()
             for key, width in {"code": 127, "opening": 188, "change": 165}.items():
                 app.stocks.column(key, width=width)
             app.save_stock_widths()
@@ -655,6 +666,9 @@ def run_self_test(report_path):
             require(all(app.stocks.column(key, "width") == width for key, width in saved_widths.items()),
                     "重新打开后未恢复股票表列宽")
             report["checks"]["stock_column_widths_restored_after_restart"] = True
+            require(app.stocks.set("sz000628", "short_term") and app.short_term_vars["dealer"].get(),
+                    "重新打开后未恢复短线股票或短线信号")
+            report["checks"]["short_term_choices_restored_after_restart"] = True
             require((root.winfo_width(), root.winfo_height()) == expected_size,
                     "重新打开后未恢复窗口尺寸")
             report["checks"]["window_size_restored_after_restart"] = True

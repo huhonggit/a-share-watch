@@ -20,12 +20,16 @@ DANGER = "#f56c6c"
 FONT = ("Microsoft YaHei UI", 10)
 
 
-def _checkbox_images(root):
-    """按 Tk 当前 DPI 绘制方框，图标与文字间保留 Element 的间距。"""
-    if hasattr(root, "_element_checkbox_images"):
-        return root._element_checkbox_images
+def checkbox_images(root, *, with_text=False):
+    """按 Tk 当前 DPI 绘制透明背景的方框，有文字时保留间距。"""
+    if not hasattr(root, "_element_checkbox_images"):
+        root._element_checkbox_images = {}
+    cache = root._element_checkbox_images
+    if with_text in cache:
+        return cache[with_text]
     scale = max(1, float(root.tk.call("tk", "scaling")) / (4 / 3))
-    size, gap = round(14 * scale), round(8 * scale)
+    size = round(14 * scale)
+    gap = round(8 * scale) if with_text else 0
 
     def near_segment(x, y, a, b):
         dx, dy = b[0] - a[0], b[1] - a[1]
@@ -43,7 +47,7 @@ def _checkbox_images(root):
         image = tk.PhotoImage(master=root, width=size + gap, height=size)
         for row in range(size):
             colors = []
-            for column in range(size + gap):
+            for column in range(size):
                 x, y = (column + .5) * 14 / size, (row + .5) * 14 / size
 
                 def inside(inset):
@@ -52,7 +56,11 @@ def _checkbox_images(root):
                     return (inset <= x <= 14 - inset and inset <= y <= 14 - inset
                             and (x - cx) ** 2 + (y - cy) ** 2 <= radius ** 2)
 
-                color = (fill if inside(1) else border) if inside(0) else WHITE
+                if not inside(0):
+                    continue
+                if not colors:
+                    left = column
+                color = fill if inside(1) else border
                 if selected and inside(1):
                     if mark == "mixed" and 3 <= x <= 11 and 6 <= y <= 8:
                         color = ink
@@ -60,9 +68,10 @@ def _checkbox_images(root):
                                             or near_segment(x, y, (6, 9.5), (10.5, 4.5))):
                         color = ink
                 colors.append(color)
-            image.put("{" + " ".join(colors) + "}", to=(0, row))
+            if colors:
+                image.put("{" + " ".join(colors) + "}", to=(left, row))
         images[state] = image
-    root._element_checkbox_images = images
+    cache[with_text] = images
     return images
 
 
@@ -78,7 +87,7 @@ class ElementCheckbutton(tk.Checkbutton):
                          activebackground=WHITE, activeforeground=PRIMARY, disabledforeground=DISABLED,
                          font=FONT, anchor="w", relief="flat", offrelief="flat", overrelief="flat",
                          borderwidth=0, highlightthickness=0, padx=1, pady=3, takefocus=True, cursor="hand2")
-        self._images = _checkbox_images(self._root())
+        self._images = checkbox_images(self._root(), with_text=bool(text))
         self._trace = variable.trace_add("write", self._refresh)
         self.bind("<Enter>", lambda _: self._set_hover(True))
         self.bind("<Leave>", lambda _: self._set_hover(False))

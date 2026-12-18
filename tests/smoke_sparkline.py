@@ -28,7 +28,7 @@ def smoke():
         try:
             root.update()
             tree = app.stocks
-            assert tuple(tree["columns"][:4]) == ("code", "name", "sparkline", "enabled")
+            assert tuple(tree["columns"][:5]) == ("short_term", "code", "name", "sparkline", "enabled")
             assert tree.bbox("sh600000")[3] == STOCK_ROW_HEIGHT == 50
             assert int(ttk.Style(root).lookup("Treeview", "rowheight")) == 29, "运行记录行高应保留"
             chart = tree.sparkline_views["sh600000"]

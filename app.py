@@ -47,12 +47,14 @@ from windows_shell import TaskbarIdentity, WindowResizeRedraw, WindowsTray, fit_
 from windows_shell import set_startup_enabled, startup_enabled
 
 STOCK_COLUMNS = (
+    ("short_term", "短线股票", 90),
     ("code", "代码", 85), ("name", "股票 / 备注", 110), ("sparkline", "分时简图", 220), ("enabled", "监控", 100),
     ("price", "价格", 140), ("opening", "开盘价", 140), ("change", "当日涨幅", 140),
     ("support", "支撑", 140), ("resistance", "阻力", 140), ("time", "行情时间", 250),
     ("status", "状态", 155), ("daily", "日线信号 / 数据日期", 230),
 )
 DEFAULTS = {
+    "short_term_signals": [],
     "settings_version": 14, "stocks": [], "signals": list(SIGNALS), "imported_formulas": [], "signal_aliases": BUILTIN_DEFAULT_SIGNAL_ALIASES,
     "data_source": "public", "tdx_watchlist_root": "",
     "interval": 20, "cooldown": 180, "tolerance": 0.3, "duration": 12,
@@ -215,6 +217,11 @@ class App:
             if config.get("settings_version", 1) < 14:
                 self.config["signal_aliases"] = {**BUILTIN_DEFAULT_SIGNAL_ALIASES, **self.config["signal_aliases"]}
             self.imports = compile_imports(self.config["imported_formulas"])
+            labels = self.signal_labels()
+            short_term = self.config["short_term_signals"]
+            self.config["short_term_signals"] = [
+                key for key in labels if key in short_term
+            ] if isinstance(short_term, list) else []
             if isinstance(self.config["signals"], list):
                 imported = {key for item in self.imports for key in item.labels}
                 self.config["signals"] = [key for key in self.config["signals"]
@@ -351,6 +358,8 @@ class App:
         codes = set()
         for stock in settings["stocks"]:
             code = normalize_code(stock["code"])
+            if not isinstance(stock.get("short_term", False), bool):
+                raise ValueError("短线股票设置格式错误")
             if code in codes or code != stock["code"] or not isinstance(stock.get("name"), str):
                 raise ValueError("股票重复或格式错误")
             codes.add(code)
@@ -661,12 +670,19 @@ class App:
     def stock_clicked(self, event):
         resizing = self.stock_width_drag
         self.end_stock_width_resize(event)
-        if (not resizing and self.stocks.identify_region(event.x, event.y) == "cell"
-                and self.stocks.identify_column(event.x) in ("#1", "#2")):
-            self.open_radar(self.stocks.identify_row(event.y))
+        if resizing or self.stocks.identify_region(event.x, event.y) != "cell":
+            return
+        code = self.stocks.identify_row(event.y)
+        column = self.stocks.column(self.stocks.identify_column(event.x), "id")
+        if column == "short_term":
+            self.save_watchlist([{**s, "short_term": not s.get("short_term", False)} if s["code"] == code else s
+                                 for s in self.config["stocks"]])
+        elif column in ("code", "name"):
+            self.open_radar(code)
 
     def stock_double_clicked(self, event):
-        if self.stocks.identify_region(event.x, event.y) == "cell":
+        if (self.stocks.identify_region(event.x, event.y) == "cell"
+                and self.stocks.column(self.stocks.identify_column(event.x), "id") != "short_term"):
             self.open_radar(self.stocks.identify_row(event.y))
 
     def open_radar(self, code):
@@ -783,9 +799,10 @@ class App:
         for child in table.winfo_children():
             child.destroy()
         self.signal_vars, self.signal_checks = {}, {}
-        for column, heading in enumerate(("信号", "别名", "周期", "来源 TXT", "操作")):
+        self.short_term_vars = {}
+        for column, heading in enumerate(("信号", "别名", "短线信号", "周期", "来源 TXT", "操作")):
             ttk.Label(table, text=heading).grid(row=0, column=column, sticky="w", padx=10, pady=6)
-        for column in (0, 1, 3):
+        for column in (0, 1, 4):
             table.columnconfigure(column, weight=1)
         source_names = {"accumulate": "●吸筹", "dealer": "●庄", "institution": "●机构",
                         "moneybag": "钱袋子", "golden_main_entry": "主力进场★", "golden_high_sell": "高卖Q"}
@@ -807,13 +824,16 @@ class App:
             check = self.checkbox(table, original, variable)
             check.grid(row=row, column=0, sticky="w", padx=10, pady=3)
             self.signal_checks[key] = check
+            short_term = tk.BooleanVar(value=key in self.config["short_term_signals"])
+            self.short_term_vars[key] = short_term
+            self.checkbox(table, "", short_term).grid(row=row, column=2, padx=10, pady=3)
             fields = []
-            for column, value in enumerate((self.config["signal_aliases"].get(key, "—"), period, source), 1):
+            for column, value in ((1, self.config["signal_aliases"].get(key, "—")), (3, period), (4, source)):
                 field = ttk.Label(table, text=value)
                 field.grid(row=row, column=column, sticky="w", padx=10)
                 fields.append(field)
             actions = ttk.Frame(table)
-            actions.grid(row=row, column=4, sticky="w", padx=10)
+            actions.grid(row=row, column=5, sticky="w", padx=10)
             ttk.Button(actions, text="编辑别名", style="Compact.Accent.TButton", width=7,
                        command=lambda key=key: self.edit_signal_alias(key)).pack(side="left")
             if key in imported:
@@ -840,8 +860,10 @@ class App:
         self.sync_select_all(self.signal_all_var, self.signal_vars)
 
     def update_imported_signals(self, entries, imports, enabled):
-        previous = self.config["signals"]
-        if not self.save_updates(imported_formulas=entries, signals=enabled):
+        previous = self.config
+        labels = set(SIGNALS).union(*(item.labels for item in imports))
+        short_term = [key for key in previous["short_term_signals"] if key in labels]
+        if not self.save_updates(imported_formulas=entries, signals=enabled, short_term_signals=short_term):
             return False
         self.imports = imports
         self.signals_changed(previous)
@@ -914,24 +936,29 @@ class App:
                                              [enabled for enabled in self.config["signals"] if enabled != key])
                 return
 
+    def signal_choices(self):
+        return {"signals": [key for key, var in self.signal_vars.items() if var.get()],
+                "short_term_signals": [key for key, var in self.short_term_vars.items() if var.get()],
+                "sound": self.sound_var.get(), "native": self.native_var.get(), "speech": self.speech_var.get()}
+
     def apply_choices(self):
         self.sync_select_all(self.signal_all_var, self.signal_vars)
-        previous = self.config["signals"]
-        enabled = [key for key, var in self.signal_vars.items() if var.get()]
-        if self.save_updates(signals=enabled, sound=self.sound_var.get(),
-                             native=self.native_var.get(), speech=self.speech_var.get()):
+        previous = self.config
+        if self.save_updates(**self.signal_choices()):
             self.signals_changed(previous)
             self.status_var.set("信号及提醒方式的勾选设置已保存并生效。")
         else:
             for key, var in self.signal_vars.items():
-                var.set(key in previous)
+                var.set(key in previous["signals"])
+                self.short_term_vars[key].set(key in previous["short_term_signals"])
             self.sync_select_all(self.signal_all_var, self.signal_vars)
             for key, var in (("sound", self.sound_var), ("native", self.native_var), ("speech", self.speech_var)):
                 var.set(self.config[key])
 
     def signals_changed(self, previous):
         enabled = set(self.config["signals"])
-        changed = enabled.symmetric_difference(previous)
+        reclassified = set(self.config["short_term_signals"]) ^ set(previous["short_term_signals"])
+        changed = enabled.symmetric_difference(previous["signals"]) | (enabled & reclassified)
         if not changed:
             return
         self.generation += 1
@@ -940,7 +967,7 @@ class App:
                 self.signal_since[key] = self.generation
             else:
                 self.signal_since.pop(key, None)
-        self.pending_popup_events = deque(e for e in self.pending_popup_events if e["signal"] in enabled)
+        self.pending_popup_events = deque(e for e in self.pending_popup_events if e["signal"] not in changed)
         self.poll_cancel.set()
         if self.running:
             self.poll()
@@ -1023,9 +1050,13 @@ class App:
         for index, stock in enumerate(self.config["stocks"]):
             code = stock["code"]
             enabled = stock.get("enabled", True)
+            short_term = "✓" if stock.get("short_term") else ""
             daily = self.daily_status.get(code, "等待日线刷新") if enabled else "该股票已暂停"
             if code in rows and changed_only:
                 old = previous[code]
+                if stock.get("short_term", False) != old.get("short_term", False):
+                    self.stocks.set(code, "short_term", short_term)
+                    self.stocks.set(code, "daily", daily)
                 if stock["name"] != old["name"]:
                     cached = self.snapshots.get(code)
                     self.stocks.set(code, "name", stock["name"] or (cached[0].name if cached else "等待行情识别"))
@@ -1034,7 +1065,7 @@ class App:
                     self.stocks.set(code, "status", "等待刷新" if enabled else "该股票已暂停")
                     self.stocks.set(code, "daily", daily)
                 continue
-            values = (code, stock["name"] or "等待行情识别", "", "启用" if enabled else "暂停",
+            values = (short_term, code, stock["name"] or "等待行情识别", "", "启用" if enabled else "暂停",
                       "—", "—", "—", "—", "—", "—", "等待刷新" if enabled else "该股票已暂停", daily)
             if code in rows:
                 self.stocks.item(code, values=values)
@@ -1065,6 +1096,9 @@ class App:
             return False
         enabled = {s["code"] for s in stocks if s.get("enabled", True)}
         changed = previous ^ enabled
+        reclassified = {s["code"] for s in stocks if s["code"] in previous and s["code"] in enabled
+                        and s.get("short_term", False) != self.stock_by_code[s["code"]].get("short_term", False)}
+        changed |= reclassified
         if changed:
             self.generation += 1
             for code in changed:
@@ -1076,16 +1110,18 @@ class App:
                     self.stock_since[code] = self.generation
                 else:
                     self.stock_since.pop(code, None)
+            removed = previous - enabled
             self.gate.baselines.difference_update({key for key in self.gate.baselines
-                                                   if key.split(":")[-2] in changed})
-            self.pending_popup_events = deque(e for e in self.pending_popup_events if e["code"] in enabled)
+                                                   if key.split(":")[-2] in removed})
+            self.pending_popup_events = deque(e for e in self.pending_popup_events if e["code"] not in changed)
         present = {s["code"] for s in stocks}
         for cache in (self.snapshots, self.daily_status):
             for code in cache.keys() - present:
                 del cache[code]
         self.refresh_stocks(changed_only=True)
-        if self.running and enabled - previous:
-            self.poll(only=enabled - previous)
+        refresh = changed & enabled
+        if self.running and refresh:
+            self.poll(only=refresh)
         return True
 
     def search_context(self):
@@ -1253,9 +1289,7 @@ class App:
                      for path in self.formula_paths + self.daily_paths)
 
     def read_settings(self):
-        updates = {"signals": [key for key, var in self.signal_vars.items() if var.get()],
-                   "sound": self.sound_var.get(), "native": self.native_var.get(),
-                   "speech": self.speech_var.get()}
+        updates = self.signal_choices()
         try:
             for field, var in self.setting_vars.items():
                 updates[field] = float(var.get()) if field == "tolerance" else int(var.get())
@@ -1272,7 +1306,7 @@ class App:
             return False
         if self.formula_stamp != old_stamp or any(updates[k] != previous[k] for k in ("cooldown", "tolerance")):
             self.poll_cancel.set()
-        self.signals_changed(previous["signals"])
+        self.signals_changed(previous)
         return True
 
     def save_settings(self):
@@ -1377,9 +1411,12 @@ class App:
             self.stop()
             self.status_var.set(f"公式文件读取失败：{error}")
             return
-        codes = [s["code"] for s in self.config["stocks"]
-                 if s.get("enabled", True) and (only is None or s["code"] in only)]
-        if not codes:
+        groups = {}
+        for stock in self.config["stocks"]:
+            code = stock["code"]
+            if stock.get("enabled", True) and (only is None or code in only):
+                groups.setdefault(stock.get("short_term", False), []).append(code)
+        if not groups:
             if only is not None:
                 return
             self.status_var.set("没有启用的股票。")
@@ -1390,10 +1427,15 @@ class App:
             self.timer = self.root.after(self.config["interval"] * 1000, self.poll)
         if self.poll_cancel.is_set():
             self.poll_cancel = threading.Event()
+        enabled = frozenset(self.config["signals"])
+        short_term = frozenset(self.config["short_term_signals"])
+        for is_short_term, codes in groups.items():
+            self.poll_group(codes, manual, enabled & short_term if is_short_term else enabled - short_term)
+
+    def poll_group(self, codes, manual, enabled):
         generation, formula, tolerance = self.generation, self.formula, self.config["tolerance"]
         daily_formula = self.daily_formula
-        need_daily_amount = bool(GOLDEN_AMOUNT_SIGNALS.intersection(self.config["signals"]) - daily_formula.unavailable.keys())
-        enabled = frozenset(self.config["signals"])
+        need_daily_amount = bool(GOLDEN_AMOUNT_SIGNALS.intersection(enabled) - daily_formula.unavailable.keys())
         imports = tuple(item for item in self.imports if enabled & item.labels.keys())
         imported_daily = any(item.period == "daily" for item in imports)
         daily_options = {"include_amount": True} if need_daily_amount or imported_daily else {}
@@ -1608,6 +1650,7 @@ class App:
         code, signal = event["code"], event["signal"]
         stock = self.stock_by_code.get(code)
         return (self.running and stock and stock.get("enabled", True) and signal in self.config["signals"]
+                and stock.get("short_term", False) == (signal in self.config["short_term_signals"])
                 and generation >= max(self.session_since, self.stock_since.get(code, 0), self.signal_since.get(signal, 0)))
 
     def store_alerts(self, events):
@@ -1683,7 +1726,8 @@ class App:
             status = "休市 / 行情延迟 · 不弹窗"
         if not stock.get("enabled", True):
             status = "该股票已暂停"
-        values = (code, stock["name"] or snapshot.name, "", "启用" if stock.get("enabled", True) else "暂停",
+        values = ("✓" if stock.get("short_term") else "", code, stock["name"] or snapshot.name, "",
+                  "启用" if stock.get("enabled", True) else "暂停",
                   f"{snapshot.current:.3f}", f"{snapshot.opening:.3f}" if math.isfinite(snapshot.opening) else "—",
                   f"{snapshot.change_percent:+.2f}%" if math.isfinite(snapshot.change_percent) else "—",
                   f"{support:.3f}" if math.isfinite(support) else "—",

@@ -60,7 +60,7 @@ def smoke():
                 blocker[0].set()
                 assert blocker[1].wait(15)
             events = [{"code": snapshot.code, "name": snapshot.name, "signal": key, "detail": f"call-{number}"}
-                      for key in enabled if key in ("moneybag", "board_ignition")]
+                      for key in enabled if key in ("moneybag", "accumulate", "board_ignition")]
             return SignalResult("", events=events, support=9, resistance=12)
 
         def edit_selected(code):
@@ -158,6 +158,35 @@ def smoke():
             assert not any(e["signal"] == "board_ignition" for e in delivered)
             assert any(e["code"] == added and e["signal"] == "moneybag" for e in delivered)
 
+            # A pending ordinary alert must not follow a stock into the short-term group.
+            root.grab_set()
+            app.pending_popup_events.append(dict(delayed[0], detail="before-switch"))
+            row = app.signal_checks["moneybag"].grid_info()["row"]
+            short_check = app.signal_rows.grid_slaves(row=row, column=2)[0]
+            with patch.object(app.radar, "open") as radar:
+                check = app.stocks.quote_labels[added, "short_term"]
+                image = check.cget("image")
+                assert image == short_check.cget("image")
+                assert root.tk.call("image", "width", image) == root.tk.call("image", "height", image)
+                assert root.tk.getboolean(root.tk.call(image, "transparency", "get", 0, 0))
+                check.event_generate("<ButtonPress-1>", x=20, y=10, time=2000)
+                check.event_generate("<ButtonRelease-1>", x=20, y=10, time=2030)
+                root.update()
+                radar.assert_not_called()
+            assert app.stock_by_code[added]["short_term"] and app.stocks.set(added, "short_term")
+            assert check.cget("image") == short_check.cget("selectimage")
+            assert not app.pending_popup_events
+            short_check.invoke()
+            assert app.config["short_term_signals"] == ["moneybag"]
+            root.grab_release()
+            pump(root, lambda: not app.busy and not app.pending_popup_events)
+            delivered.clear()
+            app.refresh_once()
+            pump(root, lambda: not app.busy and not app.pending_popup_events)
+            assert {(e["code"], e["signal"]) for e in delivered} == {
+                (added, "moneybag"), (replacement, "accumulate")}
+            assert app.stocks.set(added, "short_term")
+
             # Restart while an old calculation for the same code still owns its slot.
             old_entered, old_release = block_next(added)
             app.refresh_once()
@@ -181,6 +210,8 @@ def smoke():
                 dialog.destroy()
                 app.signal_checks["moneybag"].invoke()
                 assert app.signal_vars["moneybag"].get()
+                short_check.invoke()
+                assert app.short_term_vars["moneybag"].get()
                 assert app.config == saved
             assert all(ref() is None for ref in picker_variables)
             with ThreadPoolExecutor(1) as collector:
