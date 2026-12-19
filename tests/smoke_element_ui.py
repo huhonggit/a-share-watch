@@ -31,8 +31,8 @@ def smoke(preview=False):
             assert style.lookup("Treeview", "fieldbackground") == WHITE
             assert style.lookup("Accent.TButton", "background") == PRIMARY
             assert style.lookup("Treeview", "background", ("selected",)) == PRIMARY_LIGHT
-            assert app.signal_checks["dealer"].cget("fg") == PRIMARY
-            assert app.signal_checks["dealer"].cget("selectimage")
+            assert app.signal_table.itemcget("check-label:dealer", "fill") == PRIMARY
+            assert app.signal_table.itemcget("check-icon:dealer", "image") == str(app.signal_table.check_images["on"])
             for index, stock in enumerate(stocks):
                 snapshot = sample([9.8, 10.1, 9.9, 10.4, 10.2], ["0930", "0945", "1000", "1015", "1030"])
                 snapshot.code, snapshot.name = stock["code"], stock["name"]

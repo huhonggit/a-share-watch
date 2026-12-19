@@ -2,7 +2,7 @@
 import math
 import tkinter as tk
 from tkinter import ttk
-from sparkline import geometry, make_series, valid_price
+from sparkline import geometry, join_strokes, make_series, valid_price
 from bordered_table import BorderedTreeview
 
 STOCK_ROW_HEIGHT = 50
@@ -24,21 +24,62 @@ class StockTable(BorderedTreeview):
         self.tag_selects = {}
         self.quote_labels = {}
         self.quote_colors = {}
+        self._row_values = {}
         self.sparkline_data = {}
         self.sparkline_views = {}
+        self._sparkline_series = {}
         self._sparkline_cache = {}
         self._visible_rows = set()
         self._previous_rows = set()
-        self._paint_timer = None
+        self._overlay_pool = {kind: [] for kind in ("code", "quote", "tag", "sparkline")}
+        self._dirty_rows = set()
+        self._paint_all = False
         self._last_code_press = None
-        for event in ("<Configure>", "<Map>", "<<TreeviewSelect>>", "<B1-Motion>", "<ButtonRelease-1>"):
-            self.bind(event, lambda _: self.repaint_codes(), add="+")
+        self._pointer_cursor = self.cget("cursor")
+        self._cell_style = ttk.Style(self)
+        self.bind("<<TreeviewSelect>>", lambda _: self.repaint_codes(), add="+")
         self.bind("<Motion>", self._pointer, add="+")
-        self.bind("<Destroy>", self._destroy, add="+")
 
     def repaint_codes(self):
-        if self._paint_timer is None and self.winfo_ismapped():
-            self._paint_timer = self.after_idle(self._paint_codes)
+        self._paint_all = True
+        self._schedule_redraw()
+
+    def repaint_row(self, row):
+        if row in self._visible_rows:
+            self._dirty_rows.add(row)
+            self._schedule_redraw()
+
+    def delete(self, *rows):
+        super().delete(*rows)
+        removed = set(rows)
+        self._discard_overlays(removed)
+        self._dirty_rows.difference_update(removed)
+        for row in removed:
+            self.quote_colors.pop(row, None)
+            self.sparkline_data.pop(row, None)
+            self._row_values.pop(row, None)
+
+    def item(self, item, option=None, **kwargs):
+        if option is None and len(kwargs) == 1 and isinstance(kwargs.get("values"), (list, tuple)):
+            values = tuple(kwargs["values"])
+            if self._row_values.get(item) == values:
+                return {}
+            result = super().item(item, values=values)
+            self._row_values[item] = values
+            self.repaint_row(item)
+            return result
+        result = super().item(item, option, **kwargs)
+        if kwargs:
+            self._row_values.pop(item, None)
+        return result
+
+    def set(self, item, column=None, value=None):
+        result = super().set(item, column, value)
+        if value is not None:
+            self._row_values.pop(item, None)
+            if column in ("tag", "code", "price", "change"):
+                self.repaint_row(item)
+        return result
 
     def set_quote_color(self, row, current, previous):
         color = quote_color(current, previous)
@@ -48,19 +89,24 @@ class StockTable(BorderedTreeview):
             self.quote_colors[row] = color
         else:
             self.quote_colors.pop(row, None)
-        self.repaint_codes()
+        self.repaint_row(row)
 
     def set_sparkline(self, row, snapshot=None):
-        if snapshot is None:
+        data = None if snapshot is None else (
+            tuple(snapshot.closes), None if snapshot.minutes is None else tuple(snapshot.minutes),
+            snapshot.previous if valid_price(snapshot.previous) else None)
+        if self.sparkline_data.get(row) == data:
+            return
+        if data is None:
             self.sparkline_data.pop(row, None)
         else:
-            self.sparkline_data[row] = (make_series(snapshot.closes, snapshot.minutes),
-                                        snapshot.previous if valid_price(snapshot.previous) else None)
-        self.repaint_codes()
+            self.sparkline_data[row] = data
+        self._sparkline_series.pop(row, None)
+        self.repaint_row(row)
 
     def set_tag_options(self, tags):
         self.tag_options = tags
-        for select in self.tag_selects.values():
+        for select in (*self.tag_selects.values(), *self._overlay_pool["tag"]):
             select.configure(values=tags)
 
     @staticmethod
@@ -76,147 +122,182 @@ class StockTable(BorderedTreeview):
             widget.place(x=x, y=y, width=width, height=height)
             widget._cell_bounds = bounds
 
-    def _paint_codes(self):
-        self._paint_timer = None
-        if not self.winfo_ismapped():
-            return
-        rows = set(self.get_children())
-        visible = self.visible_rows()
-        current = set(visible)
-        if current != self._visible_rows:
-            self._previous_rows, self._visible_rows = self._visible_rows, current
-        retained = rows & (current | self._previous_rows)
-        for row in set(self.code_labels) - retained:
-            self.code_labels.pop(row).destroy()
-        for row in set(self.tag_selects) - retained:
-            self.tag_selects.pop(row).destroy()
-        for key in list(self.quote_labels):
-            if key[0] not in retained:
-                self.quote_labels.pop(key).destroy()
-        for row in set(self.quote_colors) - rows:
-            self.quote_colors.pop(row, None)
-        for row in set(self.sparkline_views) - retained:
-            self.sparkline_views.pop(row).destroy()
+    def _discard_overlays(self, removed):
+        for row in removed:
+            for kind, widgets in (("code", self.code_labels), ("tag", self.tag_selects),
+                                  ("sparkline", self.sparkline_views)):
+                widget = widgets.pop(row, None)
+                if widget is not None:
+                    self._release_overlay(kind, widget)
+            for column in ("price", "change"):
+                widget = self.quote_labels.pop((row, column), None)
+                if widget is not None:
+                    self._release_overlay("quote", widget)
+            self._sparkline_series.pop(row, None)
             self._sparkline_cache.pop(row, None)
-        for row in set(self.sparkline_data) - rows:
-            self.sparkline_data.pop(row, None)
-        for row, label in self.code_labels.items():
-            if row not in visible:
-                self._hide_overlay(label)
-        for row, select in self.tag_selects.items():
-            if row not in visible:
-                self._hide_overlay(select)
-        for (row, _), label in self.quote_labels.items():
-            if row not in visible:
-                self._hide_overlay(label)
-        for row, canvas in self.sparkline_views.items():
-            if row not in visible:
-                self._hide_overlay(canvas)
-        selected = set(self.selection())
-        style = ttk.Style(self)
-        has_sparkline = "sparkline" in self["columns"]
-        for row in visible:
-            self._paint_tag(row)
-            for column in ("code", "price", "change"):
-                color = "#000000" if column == "code" else self.quote_colors.get(row)
-                if row in selected:
-                    color = ((style.lookup("Treeview", "foreground", ("selected",)) or "#ffffff")
-                             if column == "code" else color)
-                self._paint_cell(row, column, color, selected, style)
-            if has_sparkline:
-                self._paint_sparkline(row, selected, style)
 
-    def _paint_tag(self, row):
+    def _release_overlay(self, kind, widget):
+        pool = self._overlay_pool[kind]
+        limit = len(self._visible_rows) * (2 if kind == "quote" else 1)
+        if len(pool) >= limit or (kind == "tag" and (widget.instate(("focus",)) or widget.instate(("pressed",)))):
+            widget.destroy()
+            return
+        self._hide_overlay(widget)
+        if kind == "tag":
+            widget.stock_row = None
+        pool.append(widget)
+
+    def _update_visible_rows(self, current):
+        if current != self._visible_rows:
+            self._discard_overlays(self._previous_rows - (current | self._visible_rows))
+            for row in self._visible_rows - current:
+                for widget in (self.code_labels.get(row), self.tag_selects.get(row), self.sparkline_views.get(row),
+                               self.quote_labels.get((row, "price")), self.quote_labels.get((row, "change"))):
+                    if widget is not None:
+                        self._hide_overlay(widget)
+            self._previous_rows, self._visible_rows = self._visible_rows, current
+
+    def _draw_overlays(self, rows, width, height, viewport_changed):
+        if viewport_changed:
+            self._update_visible_rows(set(rows))
+        if not (viewport_changed or self._paint_all):
+            rows = tuple(row for row in rows if row in self._dirty_rows)
+        self._dirty_rows.clear()
+        self._paint_all = False
+        if not rows:
+            return
+        selected = set(self.selection())
+        style = self._cell_style
+        backgrounds = tuple(style.lookup("Treeview", "background", state) or "white"
+                            for state in ((), ("selected",)))
+        selected_code = style.lookup("Treeview", "foreground", ("selected",)) or "#ffffff"
+        has_sparkline = "sparkline" in self["columns"]
+        size = (width, height)
+        for row in rows:
+            self._paint_tag(row, size)
+            background = backgrounds[row in selected]
+            code_color = selected_code if row in selected else "#000000"
+            self._paint_cell(row, "code", code_color, background, size)
+            quote = self.quote_colors.get(row)
+            for column in ("price", "change"):
+                self._paint_cell(row, column, quote, background, size)
+            if has_sparkline:
+                self._paint_sparkline(row, background, size)
+
+    def _paint_tag(self, row, size):
         box = self.bbox(row, "tag")
         select = self.tag_selects.get(row)
-        if not box or box[0] < 0 or box[0] + box[2] > self.winfo_width():
+        width, height = size
+        if not box or box[0] < 0 or box[0] + box[2] > width:
             if select:
                 self._hide_overlay(select)
             return
         if select is None:
-            select = self.tag_selects[row] = ttk.Combobox(
-                self, style="Tag.TCombobox", state="readonly", values=self.tag_options)
-
-            def changed(_):
-                if not self.change_tag(row, select.get()) and self.exists(row):
-                    select.set(self.set(row, "tag"))
-
-            select.bind("<<ComboboxSelected>>", changed)
-            select.bind("<MouseWheel>", lambda event: self._relay(event, "<MouseWheel>"))
+            pool = self._overlay_pool["tag"]
+            if pool:
+                select = pool.pop()
+            else:
+                select = ttk.Combobox(self, style="Tag.TCombobox", state="readonly", values=self.tag_options)
+                select.bind("<<ComboboxSelected>>", self._tag_changed)
+                select.bind("<MouseWheel>", lambda event: self._relay(event, "<MouseWheel>"))
+            select.stock_row = row
+            self.tag_selects[row] = select
         tag = self.set(row, "tag")
         if select.get() != tag:
             select.set(tag)
-        x, y, width, height = box
-        select_height = min(select.winfo_reqheight(), height - 2)
-        top = y + (height - select_height) // 2
-        if top + select_height >= self.winfo_height():
+        x, y, cell_width, cell_height = box
+        select_height = min(select.winfo_reqheight(), cell_height - 2)
+        top = y + (cell_height - select_height) // 2
+        if top + select_height >= height:
             self._hide_overlay(select)
             return
-        self._place_overlay(select, x + 5, top, width - 10, select_height)
+        self._place_overlay(select, x + 5, top, cell_width - 10, select_height)
 
-    def _paint_sparkline(self, row, selected, style):
+    def _tag_changed(self, event):
+        select = event.widget
+        row = select.stock_row
+        if row is not None and not self.change_tag(row, select.get()) and self.exists(row):
+            select.set(self.set(row, "tag"))
+
+    def _paint_sparkline(self, row, background, size):
         box = self.bbox(row, "sparkline")
         canvas = self.sparkline_views.get(row)
-        if (not box or box[0] + box[2] <= 2 or box[0] >= self.winfo_width() - 1
-                or box[1] >= self.winfo_height() - 1):
+        table_width, table_height = size
+        if (not box or box[0] + box[2] <= 2 or box[0] >= table_width - 1
+                or box[1] >= table_height - 1):
             if canvas:
                 self._hide_overlay(canvas)
             return
         if canvas is None:
-            canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0, takefocus=False)
-            for sequence in ("<ButtonPress-1>", "<ButtonRelease-1>", "<B1-Motion>", "<MouseWheel>", "<Button-3>"):
-                canvas.bind(sequence, lambda event, seq=sequence: self._relay(event, seq))
+            pool = self._overlay_pool["sparkline"]
+            if pool:
+                canvas = pool.pop()
+            else:
+                canvas = tk.Canvas(self, highlightthickness=0, borderwidth=0, takefocus=False)
+                self._bind_overlay_mouse(canvas)
             self.sparkline_views[row] = canvas
         x, y, width, height = box
         width, height = max(1, width - 2), max(1, height - 2)
-        background = style.lookup("Treeview", "background", ("selected",) if row in selected else ()) or "white"
-        self._place_overlay(canvas, x + 1, y + 1, width, min(height, self.winfo_height() - y - 1))
-        data = self.sparkline_data.get(row, ((), None))
+        self._place_overlay(canvas, x + 1, y + 1, width, min(height, table_height - y - 1))
+        data = self.sparkline_data.get(row)
         cache = (width, height, data, background)
         if self._sparkline_cache.get(row) == cache:
             return
         self._sparkline_cache[row] = cache
         canvas.configure(bg=background)
         canvas.delete("all")
-        baseline, strokes = geometry(*data, width, height)
+        if data is None:
+            series, previous = (), None
+        else:
+            closes, minutes, previous = data
+            if row not in self._sparkline_series:
+                self._sparkline_series[row] = make_series(closes, minutes)
+            series = self._sparkline_series[row]
+        baseline, strokes = geometry(series, previous, width, height)
         if not strokes:
             canvas.create_text(width / 2, height / 2, text="等待分时", fill="#909399",
                                font=("Microsoft YaHei UI", 9), tags="placeholder")
             return
         if baseline is not None:
             canvas.create_line(6, baseline, width - 6, baseline, fill="#9aa5b1", dash=(3, 3), tags="previous")
-        for coordinates, color in strokes:
+        for coordinates, color in join_strokes(strokes):
             if len(coordinates) == 2:
                 px, py = coordinates
                 canvas.create_oval(px - 1.5, py - 1.5, px + 1.5, py + 1.5, fill=color, outline="", tags="trace")
             else:
                 canvas.create_line(*coordinates, fill=color, width=1.5, tags="trace")
 
-    def _paint_cell(self, row, column, color, selected, style):
+    def _paint_cell(self, row, column, color, background, size):
         labels, key = (self.code_labels, row) if column == "code" else (self.quote_labels, (row, column))
-        box = self.bbox(row, column)
+        box = self.bbox(row, column) if color else ()
         label = labels.get(key)
-        if (not color or not box or box[0] + box[2] <= 2 or box[0] >= self.winfo_width() - 1
-                or box[1] >= self.winfo_height() - 1):
+        table_width, table_height = size
+        if (not box or box[0] + box[2] <= 2 or box[0] >= table_width - 1
+                or box[1] >= table_height - 1):
             if label:
                 self._hide_overlay(label)
             return
         if label is None:
-            label = tk.Label(self, anchor="w", padx=3, borderwidth=0,
-                             font=("Microsoft YaHei UI", 10), takefocus=False,
-                             cursor="hand2" if column == "code" else "")
-            for sequence in ("<ButtonPress-1>", "<ButtonRelease-1>", "<B1-Motion>",
-                             "<MouseWheel>", "<Button-3>"):
-                label.bind(sequence, lambda event, seq=sequence: self._relay(event, seq))
+            pool = self._overlay_pool["code" if column == "code" else "quote"]
+            if pool:
+                label = pool.pop()
+            else:
+                label = tk.Label(self, anchor="w", padx=3, borderwidth=0,
+                                 font=("Microsoft YaHei UI", 10), takefocus=False,
+                                 cursor="hand2" if column == "code" else "")
+                self._bind_overlay_mouse(label)
             labels[key] = label
-        background = style.lookup("Treeview", "background", ("selected",) if row in selected else ()) or "white"
         appearance = (self.set(row, column), color, background)
         if getattr(label, "_cell_appearance", None) != appearance:
             label.configure(text=appearance[0], fg=color, bg=background)
             label._cell_appearance = appearance
         x, y, width, height = box
         self._place_overlay(label, x + 1, y, max(1, width - 2),
-                            max(1, min(height - 1, self.winfo_height() - y - 1)))
+                            max(1, min(height - 1, table_height - y - 1)))
+
+    def _bind_overlay_mouse(self, widget):
+        for sequence in ("<ButtonPress-1>", "<ButtonRelease-1>", "<B1-Motion>", "<MouseWheel>", "<Button-3>"):
+            widget.bind(sequence, lambda event, seq=sequence: self._relay(event, seq))
 
     def _relay(self, event, sequence):
         x = event.widget.winfo_x() + event.x
@@ -236,10 +317,8 @@ class StockTable(BorderedTreeview):
         return "break"
 
     def _pointer(self, event):
-        self.configure(cursor="hand2" if self.identify_region(event.x, event.y) == "cell"
-                       and self.column(self.identify_column(event.x), "id") in ("code", "name") else "")
-
-    def _destroy(self, event):
-        if event.widget is self and self._paint_timer is not None:
-            self.after_cancel(self._paint_timer)
-            self._paint_timer = None
+        cursor = "hand2" if (self.identify_region(event.x, event.y) == "cell"
+                            and self.column(self.identify_column(event.x), "id") in ("code", "name")) else ""
+        if cursor != self._pointer_cursor:
+            self.configure(cursor=cursor)
+            self._pointer_cursor = cursor

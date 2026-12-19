@@ -10,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import App, DEFAULTS
 from engine import atomic_json
+from sparkline import make_series
 from stock_table import STOCK_ROW_HEIGHT
 from smoke_sources import pump
 from smoke_stock_columns import drag_column
@@ -81,6 +82,13 @@ def smoke():
             app.refresh_stocks()
             root.update()
             assert chart.find_withtag("trace"), "重绘股票列表应恢复缓存简图"
+            offscreen = replace(snapshot, code=stocks[-1]["code"])
+            with patch("stock_table.make_series", wraps=make_series) as build_series, \
+                    patch.object(tree, "visible_rows", wraps=tree.visible_rows) as scan_rows:
+                app.render_snapshot(offscreen, 8, 12)
+                root.update_idletasks()
+                build_series.assert_not_called()
+                scan_rows.assert_not_called()
             peak_visible = 0
             for step in range(21):
                 tree.yview_moveto(step / 20)
@@ -88,7 +96,15 @@ def smoke():
                 peak_visible = max(peak_visible, len(tree.visible_rows()))
                 assert len(tree.sparkline_views) <= 2 * peak_visible
                 assert len(tree.code_labels) <= 2 * peak_visible
-            assert not chart.winfo_exists()
+            assert snapshot.code not in tree.sparkline_views
+            assert len(tree.sparkline_views) + len(tree._overlay_pool["sparkline"]) <= 3 * peak_visible
+            tagged = next(code for code in tree.visible_rows()
+                          if code in tree.tag_selects and tree.tag_selects[code].winfo_ismapped())
+            select = tree.tag_selects[tagged]
+            select.set("抓板")
+            select.event_generate("<<ComboboxSelected>>")
+            assert app.stock_by_code[tagged]["tag"] == "抓板"
+            assert app.stock_by_code[snapshot.code].get("tag", "普通") == "普通"
             tree.yview_moveto(0)
             root.update()
             chart = tree.sparkline_views[snapshot.code]

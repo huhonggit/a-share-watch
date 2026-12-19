@@ -33,6 +33,7 @@ from tdx_watchlist import WATCHLIST, detect_watchlist_root, read_watchlist
 from imported_formula import ImportedBoardFormula, ImportedFormula, compile_imports
 from formula_workers import FormulaWorkers
 from signal_results import SignalResult
+from signal_table import SignalRow, SignalTable
 from engine import read_text
 from stock_picker import StockPicker
 from stock_table import STOCK_ROW_HEIGHT, StockTable
@@ -298,6 +299,7 @@ class App:
         self.stock_height_drag = None
         self.stock_width_drag = False
         self.stock_width_timer = None
+        self.stock_names_save_timer = None
         self.stock_table_show_timer = None
         self.stock_rows_ready = False
         self.window_size_timer = None
@@ -473,11 +475,11 @@ class App:
             self.stocks.heading(key, text=label)
             self.stocks.column(key, width=self.config["stock_column_widths"].get(key, width), minwidth=45, stretch=False)
         scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.stocks.yview)
-        self.stocks.configure(yscrollcommand=lambda *args: (scrollbar.set(*args), self.stocks.repaint_codes()))
+        self.stocks.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.stocks.xview)
         horizontal.pack(side="bottom", fill="x")
-        self.stocks.configure(xscrollcommand=lambda *args: (horizontal.set(*args), self.stocks.repaint_codes()))
+        self.stocks.configure(xscrollcommand=horizontal.set)
         self.stocks.pack(fill="both", expand=True)
         self.stock_table_slot.configure(height=self.stocks.winfo_reqheight() + horizontal.winfo_reqheight())
         self.watch_tab.bind("<Map>", self.schedule_stock_table, add="+")
@@ -788,9 +790,10 @@ class App:
         self.restore_signal_tags()
 
     def restore_signal_tags(self):
-        for key, select in self.signal_tag_selects.items():
-            select.configure(values=self.config["tags"])
-            select.set(self.config["signal_tags"].get(key, DEFAULT_TAG))
+        for key, variable in self.signal_tag_vars.items():
+            variable.set(self.config["signal_tags"].get(key, DEFAULT_TAG))
+        self.signal_table.options = tuple(self.config["tags"])
+        self.signal_table.redraw()
 
     def signal_labels(self):
         return {**SIGNALS, **{key: label if key in BOARD_SIGNALS else f"{label}（{formula.name}）"
@@ -815,7 +818,8 @@ class App:
             updated.pop(key, None)
         if not self.save_updates(signal_aliases=updated):
             return
-        self.refresh_signal_table()
+        self.signal_table.rows[key].alias = updated.get(key, "—")
+        self.signal_table.redraw()
         for label, check in self.history_filter_checks.items():
             check.configure(text=self.display_signal(label))
         self.apply_history_stock_filter()
@@ -839,32 +843,22 @@ class App:
         self.board_import_button.pack(side="left", padx=(6, 0))
         area = ttk.Frame(self.signals_tab, padding=(12, 0, 12, 10))
         area.pack(fill="both", expand=True)
-        canvas = tk.Canvas(area, bg=WHITE, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(area, orient="vertical", command=canvas.yview)
+        self.signal_table = SignalTable(area, self.toggle_signal, self.choose_signal_tag,
+                                        self.edit_signal_alias, self.delete_imported_signal)
+        scrollbar = ttk.Scrollbar(area, orient="vertical", command=self.signal_table.yview)
         scrollbar.pack(side="right", fill="y")
-        canvas.pack(side="left", fill="both", expand=True)
-        canvas.configure(yscrollcommand=scrollbar.set)
-        self.signal_rows = ttk.Frame(canvas)
-        window = canvas.create_window((0, 0), window=self.signal_rows, anchor="nw")
-        self.fit_scrolling_frame(canvas, window, self.signal_rows)
-        self.scroll_signal_rows = lambda event: canvas.yview_scroll(-int(event.delta / 120), "units")
-        canvas.bind("<MouseWheel>", self.scroll_signal_rows)
+        self.signal_table.pack(side="left", fill="both", expand=True)
+        self.signal_table.configure(yscrollcommand=scrollbar.set)
         self.refresh_signal_table()
 
     def refresh_signal_table(self):
-        table = self.signal_rows
-        for child in table.winfo_children():
-            child.destroy()
-        self.signal_vars, self.signal_checks = {}, {}
-        self.signal_tag_selects = {}
-        for column, heading in enumerate(("信号", "别名", "信号标签", "周期", "来源 TXT", "操作")):
-            ttk.Label(table, text=heading).grid(row=0, column=column, sticky="w", padx=10, pady=6)
-        for column in (0, 1, 4):
-            table.columnconfigure(column, weight=1)
+        rows = {}
+        self.signal_vars, self.signal_tag_vars = {}, {}
         source_names = {"accumulate": "●吸筹", "dealer": "●庄", "institution": "●机构",
                         "moneybag": "钱袋子", "golden_main_entry": "主力进场★", "golden_high_sell": "高卖Q"}
         imported = {key: (formula, label) for formula in self.imports for key, label in formula.labels.items()}
-        for row, (key, label) in enumerate(self.signal_labels().items(), 1):
+        enabled = set(self.config["signals"])
+        for key, label in self.signal_labels().items():
             period, source = "分时", self.formula_paths[0].name
             if key in DAILY_SIGNALS:
                 period, source = "日线", self.daily_paths[0].name
@@ -873,51 +867,23 @@ class App:
             if key in imported:
                 formula, label = imported[key]
                 period, source = ("日线" if formula.period == "daily" else "分时"), formula.name
-            variable = tk.BooleanVar(value=key in self.config["signals"])
-            self.signal_vars[key] = variable
             original = source_names.get(key, BUILTIN_ORIGINAL_SIGNAL_NAMES.get(key, label))
             if key in DAILY_SIGNALS:
                 original = original.removesuffix("（日线）")
-            check = self.checkbox(table, original, variable)
-            check.grid(row=row, column=0, sticky="w", padx=10, pady=3)
-            self.signal_checks[key] = check
-            select = ttk.Combobox(table, style="Tag.TCombobox", state="readonly", width=10,
-                                  values=self.config["tags"])
-            select.set(self.config["signal_tags"].get(key, DEFAULT_TAG))
-            select.grid(row=row, column=2, sticky="w", padx=10, pady=3)
-            select.bind("<<ComboboxSelected>>", lambda _: self.apply_choices())
-            self.signal_tag_selects[key] = select
-            fields = []
-            for column, value in ((1, self.config["signal_aliases"].get(key, "—")), (3, period), (4, source)):
-                field = ttk.Label(table, text=value)
-                field.grid(row=row, column=column, sticky="w", padx=10)
-                fields.append(field)
-            actions = ttk.Frame(table)
-            actions.grid(row=row, column=5, sticky="w", padx=10)
-            ttk.Button(actions, text="编辑别名", style="Compact.Accent.TButton", width=7,
-                       command=lambda key=key: self.edit_signal_alias(key)).pack(side="left")
-            if key in imported:
-                ttk.Button(actions, text="删除", style="Compact.Danger.TButton", width=7,
-                           command=lambda key=key: self.delete_imported_signal(key)).pack(side="left", padx=(6, 0))
-            else:
-                kind = ttk.Label(actions, text="内置")
-                kind.pack(side="left", padx=(6, 0))
-                fields.append(kind)
-
-            def update_row_color(*_, variable=variable, fields=tuple(fields)):
-                color = PRIMARY if variable.get() else REGULAR
-                for field in fields:
-                    field.configure(foreground=color)
-
-            trace = variable.trace_add("write", update_row_color)
-            check.bind("<Destroy>", lambda _, variable=variable, trace=trace:
-                       variable.trace_remove("write", trace), add="+")
-            update_row_color()
-            for child in actions.winfo_children():
-                child.bind("<MouseWheel>", self.scroll_signal_rows)
-        for child in table.winfo_children():
-            child.bind("<MouseWheel>", self.scroll_signal_rows)
+            rows[key] = SignalRow(original, self.config["signal_aliases"].get(key, "—"), period, source, key in imported)
+            self.signal_vars[key] = tk.BooleanVar(master=self.root, value=key in enabled)
+            self.signal_tag_vars[key] = tk.StringVar(master=self.root, value=self.config["signal_tags"].get(key, DEFAULT_TAG))
+        self.signal_table.set_rows(rows, self.signal_vars, self.signal_tag_vars, tuple(self.config["tags"]))
         self.sync_select_all(self.signal_all_var, self.signal_vars)
+
+    def toggle_signal(self, key):
+        variable = self.signal_vars[key]
+        variable.set(not variable.get())
+        self.apply_choices()
+
+    def choose_signal_tag(self, key, tag):
+        self.signal_tag_vars[key].set(tag)
+        self.apply_choices()
 
     def update_imported_signals(self, entries, imports, enabled, *, assigned_tags=None):
         previous = self.config
@@ -1003,11 +969,12 @@ class App:
 
     def signal_choices(self):
         return {"signals": [key for key, var in self.signal_vars.items() if var.get()],
-                "signal_tags": {key: select.get() for key, select in self.signal_tag_selects.items()
-                                if select.get() != DEFAULT_TAG},
+                "signal_tags": {key: var.get() for key, var in self.signal_tag_vars.items()
+                                if var.get() != DEFAULT_TAG},
                 "sound": self.sound_var.get(), "native": self.native_var.get(), "speech": self.speech_var.get()}
 
     def apply_choices(self):
+        self.signal_table.redraw()
         self.sync_select_all(self.signal_all_var, self.signal_vars)
         previous = self.config
         if self.save_updates(**self.signal_choices()):
@@ -1112,9 +1079,6 @@ class App:
         removed = rows - self.stock_by_code.keys()
         if removed:
             self.stocks.delete(*removed)
-            for code in removed:
-                self.stocks.set_quote_color(code, None, None)
-                self.stocks.set_sparkline(code)
         for index, stock in enumerate(self.config["stocks"]):
             code = stock["code"]
             enabled = stock.get("enabled", True)
@@ -1146,10 +1110,17 @@ class App:
     def persist(self, settings=None):
         try:
             atomic_json(self.config_path, self.config if settings is None else settings)
+            if self.stock_names_save_timer is not None:
+                self.root.after_cancel(self.stock_names_save_timer)
+                self.stock_names_save_timer = None
             return True
         except OSError as error:
             messagebox.showerror("设置未保存", str(error), parent=self.root)
             return False
+
+    def save_discovered_stock_names(self):
+        self.stock_names_save_timer = None
+        self.persist()
 
     def save_updates(self, **updates):
         settings = {**self.config, **updates}
@@ -1388,6 +1359,7 @@ class App:
         if self.formula_stamp != old_stamp or any(updates[k] != previous[k] for k in ("cooldown", "tolerance")):
             self.poll_cancel.set()
         self.signals_changed(previous)
+        self.signal_table.redraw()
         return True
 
     def save_settings(self):
@@ -1702,10 +1674,7 @@ class App:
                     continue
                 snapshot = item
                 self.snapshots[snapshot.code] = (snapshot, result.support, result.resistance)
-                self.render_snapshot(snapshot, result.support, result.resistance)
-                if result.status and self.stocks.exists(snapshot.code):
-                    status = self.stocks.set(snapshot.code, "status")
-                    self.stocks.set(snapshot.code, "status", status + " · " + result.status)
+                self.render_snapshot(snapshot, result.support, result.resistance, signal_status=result.status)
                 state = "数据正常" if is_fresh(snapshot) else "休市或数据未更新，不弹窗"
                 self.status_var.set(f"检查于 {china_now():%H:%M:%S} · 公开分时 · 行情 {datetime_display(snapshot.quote_time)} · {state}")
         except queue.Empty:
@@ -1794,14 +1763,15 @@ class App:
                 if popup.state() != "withdrawn":
                     popup.withdraw()
 
-    def render_snapshot(self, snapshot, support, resistance):
+    def render_snapshot(self, snapshot, support, resistance, *, signal_status=""):
         code = snapshot.code
         if not self.stocks.exists(code):
             return
         stock = self.stock_by_code[code]
         if not stock["name"] and snapshot.name != code[2:]:
             stock["name"] = snapshot.name
-            self.persist()
+            if self.stock_names_save_timer is None:
+                self.stock_names_save_timer = self.root.after(300, self.save_discovered_stock_names)
         status = "正常 · 已完成 " + snapshot.minute[:2] + ":" + snapshot.minute[2:]
         if snapshot.source_detail:
             status += " · " + snapshot.source_detail
@@ -1809,10 +1779,13 @@ class App:
             status = "休市 / 行情延迟 · 不弹窗"
         if not stock.get("enabled", True):
             status = "该股票已暂停"
+        if signal_status:
+            status += " · " + signal_status
+        change = snapshot.change_percent
         values = (stock.get("tag", DEFAULT_TAG), code, stock["name"] or snapshot.name, "",
                   "启用" if stock.get("enabled", True) else "暂停",
                   f"{snapshot.current:.3f}", f"{snapshot.opening:.3f}" if math.isfinite(snapshot.opening) else "—",
-                  f"{snapshot.change_percent:+.2f}%" if math.isfinite(snapshot.change_percent) else "—",
+                  f"{change:+.2f}%" if math.isfinite(change) else "—",
                   f"{support:.3f}" if math.isfinite(support) else "—",
                   f"{resistance:.3f}" if math.isfinite(resistance) else "—",
                   datetime_display(snapshot.quote_time), status, self.daily_status.get(code, "等待日线刷新"))
@@ -1917,9 +1890,10 @@ class App:
             self.history_timer = self.root.after(60_000, self.prune_history)
 
     def remove_expired_rows(self, cutoff):
-        for identity, stamp in list(self.history_times.items()):
-            if stamp < cutoff:
-                self.history.delete(identity)
+        expired = [identity for identity, stamp in self.history_times.items() if stamp < cutoff]
+        if expired:
+            self.history.delete(*expired)
+            for identity in expired:
                 del self.history_times[identity]
 
     def trim_history(self):
@@ -1928,8 +1902,9 @@ class App:
         children = self.history.get_children()
         if len(children) > self.history_page_limit:
             # 只限制已展开的界面行数，数据库仍保留完整三天记录，可继续翻页。
-            for identity in children[self.history_page_limit:]:
-                self.history.delete(identity)
+            trimmed = children[self.history_page_limit:]
+            self.history.delete(*trimmed)
+            for identity in trimmed:
                 self.history_times.pop(identity, None)
             retained = [identity for identity in children[:self.history_page_limit] if identity in self.history_times]
             if retained:
@@ -2195,6 +2170,9 @@ class App:
             self.root.after_cancel(self.stock_width_timer)
             self.stock_width_timer = None
         self.save_stock_widths()
+        if self.stock_names_save_timer is not None:
+            self.root.after_cancel(self.stock_names_save_timer)
+            self.save_discovered_stock_names()
         self.cancel_auto_start()
         self.log("运行", "", "", "应用关闭，盯盘已停止")
         self.closing = True

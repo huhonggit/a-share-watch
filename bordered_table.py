@@ -11,6 +11,7 @@ class BorderedTreeview(ttk.Treeview):
         self._grid_timer = None
         self._grid_lines = []
         self._grid_boxes = []
+        self._viewport = None
         self._last_border_press = None
         self._scroll_callbacks = {}
         self._scroll_ranges = {}
@@ -58,8 +59,12 @@ class BorderedTreeview(ttk.Treeview):
         self.redraw_borders()
 
     def redraw_borders(self):
-        if self._grid_ready and self._grid_timer is None:
-            self._grid_timer = self.after_idle(self._draw_borders)
+        self._viewport = None
+        self._schedule_redraw()
+
+    def _schedule_redraw(self):
+        if self._grid_ready and self._grid_timer is None and self.winfo_ismapped():
+            self._grid_timer = self.after_idle(self._redraw_viewport)
 
     def visible_rows(self):
         height = self.winfo_height()
@@ -70,13 +75,27 @@ class BorderedTreeview(ttk.Treeview):
         rows.pop("", None)
         return rows
 
-    def _draw_borders(self):
+    def _redraw_viewport(self):
         self._grid_timer = None
+        if not self.winfo_ismapped():
+            return
+        viewport_changed = self._viewport is None
+        if viewport_changed:
+            width, height = self.winfo_width(), self.winfo_height()
+            rows = tuple(self.visible_rows()) if width > 2 and height > 2 else ()
+            self._viewport = (rows, width, height)
+        rows, width, height = self._viewport
+        self._draw_overlays(rows, width, height, viewport_changed)
+        if viewport_changed:
+            self._draw_borders(rows, width, height)
+
+    def _draw_overlays(self, rows, width, height, viewport_changed):
+        pass
+
+    def _draw_borders(self, rows, width, height):
         boxes = []
-        width, height = self.winfo_width(), self.winfo_height()
-        if self.winfo_ismapped() and width > 2 and height > 2:
-            visible = [(row, self.bbox(row)) for row in self.visible_rows()]
-            visible = [(row, box) for row, box in visible if box]
+        if rows:
+            visible = [(row, box) for row in rows if (box := self.bbox(row))]
             if visible:
                 top = max(1, min(box[1] for _, box in visible))
                 bottom = min(height - 1, max(box[1] + box[3] for _, box in visible))

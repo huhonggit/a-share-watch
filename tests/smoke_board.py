@@ -49,7 +49,7 @@ def smoke():
                 assert not any(isinstance(child, ttk.Button) for child in app.tag_editor.chips[tag].winfo_children())
                 app.remove_tag(tag)
             assert app.config["tags"] == ["普通", "抓板"]
-            assert app.signal_tag_selects["moneybag"].get() == "普通"
+            assert app.signal_tag_vars["moneybag"].get() == "普通"
             assert len(app.imports) == 1
             assert set(app.config["signals"]) == {"moneybag", *BOARD_SIGNALS, *GOLDEN_EXTRA_SIGNALS} - set(RETIRED_DAILY_SIGNALS)
             assert "主力扫板" not in app.history_filter_vars
@@ -58,8 +58,8 @@ def smoke():
             assert "突破（分时）(抓板)" not in app.history_filter_vars
             for key, label in BOARD_SIGNALS.items():
                 assert label.endswith("(抓板)")
-                assert app.signal_checks[key].cget("text") == BUILTIN_ORIGINAL_SIGNAL_NAMES[key]
-                assert app.signal_tag_selects[key].get() == "抓板"
+                assert app.signal_table.rows[key].name == BUILTIN_ORIGINAL_SIGNAL_NAMES[key]
+                assert app.signal_tag_vars[key].get() == "抓板"
                 assert label in app.history_filter_checks
             assert not app.signal_vars["dealer"].get(), "升级不能改动原有信号的选择"
             for widgets in (app.history_filter_checks,):
@@ -114,7 +114,7 @@ def smoke():
             assert app.config["tags"] == ["普通", "抓板", "自定义"]
             assert app.stocks.tag_selects[s.code].get() == "抓板"
             assert "board_ignition" not in app.signal_vars and "board_full" in app.signal_vars
-            assert app.signal_tag_selects["board_full"].get() == "抓板"
+            assert app.signal_tag_vars["board_full"].get() == "抓板"
             assert not app.history_filter_vars["起爆（分时）(抓板)"].get()
             assert app.config["signals"] == [], "再次启动不能重新勾选已关闭的新信号"
             assert any(row.get("event", {}).get("signal") == "board_ignition" for row in app.history_store.load())

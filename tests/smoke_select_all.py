@@ -21,8 +21,8 @@ def smoke():
             root.update()
             assert app.signal_all_var.get() == 1
             assert app.history_all_var.get() == -1 and not app.history_filter_vars["运行"].get()
-            key = next(iter(app.signal_checks))
-            app.signal_checks[key].invoke()
+            key = next(iter(app.signal_table.rows))
+            app.toggle_signal(key)
             assert app.signal_all_var.get() == -1
             app.signal_all_check.invoke()
             assert app.signal_all_var.get() == 1 and all(var.get() for var in app.signal_vars.values())
@@ -51,7 +51,7 @@ def smoke():
             app.history_filter_checks["分时低吸"].invoke()
             assert app.history_all_var.get() == -1
             assert all(app.history.set(row, "signal") == "分时低吸" for row in app.history.get_children())
-            app.signal_checks[key].invoke()
+            app.toggle_signal(key)
             assert app.signal_all_var.get() == -1
             saved = json.loads((directory / "settings.json").read_text(encoding="utf-8"))
             assert saved["signals"] == [key]

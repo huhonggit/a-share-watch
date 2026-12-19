@@ -30,15 +30,15 @@ def smoke():
         assert app.formula is not None
         assert "moneybag" in app.config["signals"]
         assert app.daily_formula is not None
-        assert app.signal_checks["moneybag"].cget("text") == "钱袋子"
+        assert app.signal_table.rows["moneybag"].name == "钱袋子"
         assert "分时买入" in app.history_filter_checks and "钱袋子（银河分时）" not in app.history_filter_checks
         assert not app.history_filter_vars["分时买入"].get(), "旧名称下取消勾选的记录类型应继续隐藏"
-        assert app.signal_checks["dealer"].cget("text") == "●庄"
+        assert app.signal_table.rows["dealer"].name == "●庄"
         assert "庄" not in app.history_filter_vars and not app.history_filter_vars["分时低吸"].get()
         assert not app.history_filter_vars["强势突破（日线）"].get()
         assert "golden_bull" in app.config["signals"] and "golden_funds_entry" in app.config["signals"]
-        assert app.signal_checks["batch_sell"].cget("text") == "分批出货"
-        assert "daily_escape" not in app.signal_checks
+        assert app.signal_table.rows["batch_sell"].name == "分批出货"
+        assert "daily_escape" not in app.signal_table.rows
         assert "dealer" not in app.config["signals"]
         assert app.config["stocks"][0]["code"] == "sz000628"
         assert "history_height" not in app.config
@@ -70,12 +70,39 @@ def smoke():
         assert app.read_settings() and app.config["interval"] == 1
         app.tabs.select(app.signals_tab)
         root.update()
-        for check in app.signal_checks.values():
-            assert check.cget("indicatoron") == 0 and check.cget("image") and check.cget("selectimage")
-            assert check.winfo_ismapped()
-        # 按钮 invoke 模拟真实点击，检查立即落盘及音效、通知独立开关。
-        app.signal_checks["moneybag"].invoke()
-        app.signal_checks["golden_bull"].invoke()
+        table = app.signal_table
+        assert table.winfo_ismapped()
+        assert table.winfo_children() == [table.tag_select] and not table.tag_select.winfo_ismapped()
+        assert all((key, "toggle") in table.actions for key in app.signal_vars)
+
+        def click_signal_action(key, action):
+            left, top, right, bottom = table.actions[key, action]
+            total = int(table.cget("scrollregion").split()[-1])
+            table.yview_moveto(top / total)
+            root.update()
+            x = int((left + right) / 2)
+            y = int((top + bottom) / 2 - table.canvasy(0))
+            table.event_generate("<ButtonPress-1>", x=x, y=y)
+            table.event_generate("<ButtonRelease-1>", x=x, y=y)
+            root.update()
+
+        def choose_tag(index):
+            click_signal_action("moneybag", "tag")
+            assert table.tag_select.winfo_ismapped()
+            listbox = f"{table.tag_popdown}.f.l"
+            assert root.tk.call(listbox, "get", 1) == "抓板"
+            root.tk.call(listbox, "selection", "clear", 0, "end")
+            root.tk.call(listbox, "selection", "set", index)
+            root.tk.call("ttk::combobox::LBSelected", listbox)
+            root.update()
+            assert not table.tag_select.winfo_ismapped()
+
+        choose_tag(1)
+        assert app.signal_tag_vars["moneybag"].get() == app.config["signal_tags"]["moneybag"] == "抓板"
+        choose_tag(0)
+        assert app.signal_tag_vars["moneybag"].get() == "普通"
+        click_signal_action("moneybag", "toggle")
+        click_signal_action("golden_bull", "toggle")
         app.sound_check.invoke()
         app.native_check.invoke()
         saved = json.loads((path / "settings.json").read_text(encoding="utf-8"))

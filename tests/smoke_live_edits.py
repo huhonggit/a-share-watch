@@ -42,7 +42,7 @@ def smoke():
         root.update()
         assert app.config["tags"] == ["普通", "抓板"]
         assert all(app.stocks.set(code, "tag") == "普通" for code in (first, second))
-        assert all(select.get() == "普通" for select in app.signal_tag_selects.values())
+        assert all(select.get() == "普通" for select in app.signal_tag_vars.values())
         calls, delivered = Counter(), []
         picker_variables = []
         lock = threading.Lock()
@@ -142,8 +142,8 @@ def smoke():
             app.pending_popup_events.extend(dict(e, detail="queued-popup") for e in delayed)
             app.store_alerts(delayed)
             pump(root, disk_entered.is_set)
-            app.signal_checks["moneybag"].invoke()
-            app.signal_checks["moneybag"].invoke()
+            app.toggle_signal("moneybag")
+            app.toggle_signal("moneybag")
             root.grab_release()
             pump(root, lambda: any(e["detail"] == "delayed-commit" for e in delivered))
             assert app.pending_history and app.running
@@ -185,16 +185,15 @@ def smoke():
             root.grab_set()
             app.pending_popup_events.append(dict(delayed[0], detail="before-switch"))
             stock_select = app.stocks.tag_selects[added]
-            signal_select = app.signal_tag_selects["moneybag"]
-            assert stock_select["values"] == signal_select["values"] == ("普通", "抓板", "短线")
+            signal_select = app.signal_tag_vars["moneybag"]
+            assert stock_select["values"] == app.signal_table.options == ("普通", "抓板", "短线")
             with patch.object(app.radar, "open") as radar:
                 stock_select.set("短线")
                 stock_select.event_generate("<<ComboboxSelected>>")
                 radar.assert_not_called()
             assert app.stock_by_code[added]["tag"] == app.stocks.set(added, "tag") == "短线"
             assert not app.pending_popup_events
-            signal_select.set("短线")
-            signal_select.event_generate("<<ComboboxSelected>>")
+            app.choose_signal_tag("moneybag", "短线")
             assert app.config["signal_tags"]["moneybag"] == "短线"
             root.grab_release()
             pump(root, lambda: not app.busy and not app.pending_popup_events)
@@ -226,10 +225,9 @@ def smoke():
                 dialog = edit_selected(first)
                 assert dialog.winfo_exists()
                 dialog.destroy()
-                app.signal_checks["moneybag"].invoke()
+                app.toggle_signal("moneybag")
                 assert app.signal_vars["moneybag"].get()
-                signal_select.current(0)
-                signal_select.event_generate("<<ComboboxSelected>>")
+                app.choose_signal_tag("moneybag", "普通")
                 assert signal_select.get() == "短线"
                 assert app.config == saved
             remove = next(child for child in editor.chips["短线"].winfo_children() if isinstance(child, ttk.Button))
@@ -237,7 +235,7 @@ def smoke():
             pump(root, lambda: not app.busy)
             assert app.config["tags"] == ["普通", "抓板"] and "moneybag" not in app.config["signal_tags"]
             assert stock_select.get() == signal_select.get() == "普通"
-            assert stock_select["values"] == signal_select["values"] == ("普通", "抓板")
+            assert stock_select["values"] == app.signal_table.options == ("普通", "抓板")
             assert all(ref() is None for ref in picker_variables)
             with ThreadPoolExecutor(1) as collector:
                 collector.submit(gc.collect).result(timeout=5)

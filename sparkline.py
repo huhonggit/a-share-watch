@@ -73,3 +73,21 @@ def geometry(series, previous, width, height):
             else:
                 strokes.append((a + b, color((price_a + price_b) / 2)))
     return point(0, previous)[1] if has_previous and low <= previous <= high else None, tuple(strokes)
+
+
+def join_strokes(strokes):
+    """同色且相连的线段共用一条折线，保留不同颜色、断点和单点。"""
+    line, line_color = [], None
+    for coordinates, color in strokes:
+        if len(coordinates) == 4 and line and color == line_color and tuple(line[-2:]) == coordinates[:2]:
+            line.extend(coordinates[2:])
+            continue
+        if line:
+            yield line, line_color
+            line = []
+        if len(coordinates) == 2:
+            yield coordinates, color
+        else:
+            line, line_color = list(coordinates), color
+    if line:
+        yield line, line_color

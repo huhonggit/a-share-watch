@@ -270,10 +270,10 @@ def run_self_test(report_path):
                 require(str(Path(sys.executable)) in identity.read(2), "任务栏启动路径未跟随当前 EXE 更新")
                 report["checks"]["embedded_executable_icon"] = True
             report["checks"]["stable_icon_cache_and_taskbar_identity"] = True
-            require(app.signal_checks["moneybag"].cget("text") == "钱袋子"
+            require(app.signal_table.rows["moneybag"].name == "钱袋子"
                     and "分时买入" in app.history_filter_checks, "分时买入信号名称未更新")
             report["checks"]["renamed_intraday_buy_signal"] = True
-            require(app.signal_checks["dealer"].cget("text") == "●庄"
+            require(app.signal_table.rows["dealer"].name == "●庄"
                     and "分时低吸" in app.history_filter_checks and "庄" not in app.history_filter_checks,
                     "分时低吸信号名称未更新")
             report["checks"]["renamed_intraday_dip_signal"] = True
@@ -372,7 +372,7 @@ def run_self_test(report_path):
                                    minute="0932", opens=[10] * 3, highs=[10, 10.001, 10.002], lows=[10] * 3)
             require("board_ignition" not in app.signal_vars and app.formula.board is None, "抓板信号不应默认加载")
             app.board_import_button.invoke()
-            require(app.signal_tag_selects["board_ignition"].get() == "抓板", "抓板信号未自动选择抓板标签")
+            require(app.signal_tag_vars["board_ignition"].get() == "抓板", "抓板信号未自动选择抓板标签")
             from formula_workers import calculate_quote
             board_values = calculate_quote(app.formula, "minute", board_sample, .3, app.imports,
                                            frozenset(app.config["signals"]))[0]
@@ -548,11 +548,12 @@ def run_self_test(report_path):
                     "日线信号或去重失败")
             app.tabs.select(app.signals_tab)
             root.update()
-            require(app.signal_checks["golden_bull"].winfo_ismapped()
-                    and int(app.signal_checks["golden_funds_entry"].grid_info()["column"]) == 0,
+            require(app.signal_table.winfo_ismapped()
+                    and ("golden_bull", "toggle") in app.signal_table.actions
+                    and ("golden_funds_entry", "toggle") in app.signal_table.actions,
                     "信号表未显示")
             report["checks"]["daily_ohlc_signals_checkboxes_and_deduplication"] = True
-            require("low_buy" in app.signal_checks and app.daily_formula.uses_zxnh_approximation
+            require("low_buy" in app.signal_table.rows and app.daily_formula.uses_zxnh_approximation
                     and "low_buy" not in app.daily_formula.unavailable
                     and "AMOUNT" in daily_signals.errors.get("low_buy", ""), "低买近似指标或真实成交额保护异常")
             low_bars = [DailyBar(bar.date, 10, 12, 8, 10, 100, 100000) for bar in bars]
@@ -564,9 +565,9 @@ def run_self_test(report_path):
             require(low_values.context["low_buy"]["zxnh_mode"] == "approximate", "未标明直线拟合近似")
             report["checks"]["low_buy_with_zxnh_approximation_and_real_amount_guard"] = True
             from daily import DAILY_SIGNALS, RETIRED_DAILY_SIGNALS
-            require(set(DAILY_SIGNALS) <= app.signal_checks.keys()
+            require(set(DAILY_SIGNALS) <= app.signal_table.rows.keys()
                     and set(DAILY_SIGNALS) == daily_signals.keys()
-                    and not (RETIRED_DAILY_SIGNALS & app.signal_checks.keys()),
+                    and not (RETIRED_DAILY_SIGNALS & app.signal_table.rows.keys()),
                     "日线信号勾选项异常")
             report["checks"]["golden_daily_signals_only"] = True
             app.log("运行", "sz000628", "", "独立 EXE 日志恢复自检")
@@ -651,16 +652,14 @@ def run_self_test(report_path):
                          for widget in (*editor.chips.values(), editor.add_button)}) == 1,
                     "默认标签与新增标签的宽高不一致")
             stock_select = app.stocks.tag_selects["sz000628"]
-            signal_select = app.signal_tag_selects["dealer"]
-            require(stock_select["values"] == signal_select["values"] == ("普通", "抓板", "测试标签"),
+            require(stock_select["values"] == app.signal_table.options == ("普通", "抓板", "测试标签"),
                     "标签设置未同步到两个选择器")
             with patch.object(app.radar, "open") as open_radar:
                 stock_select.set("测试标签")
                 stock_select.event_generate("<<ComboboxSelected>>")
                 root.update()
                 require(not open_radar.called and app.stocks.set("sz000628", "tag") == "测试标签", "股票标签选择失败")
-            signal_select.set("测试标签")
-            signal_select.event_generate("<<ComboboxSelected>>")
+            app.choose_signal_tag("dealer", "测试标签")
             for key, width in {"code": 127, "opening": 188, "change": 165}.items():
                 app.stocks.column(key, width=width)
             app.save_stock_widths()
@@ -681,9 +680,9 @@ def run_self_test(report_path):
             require(all(app.stocks.column(key, "width") == width for key, width in saved_widths.items()),
                     "重新打开后未恢复股票表列宽")
             report["checks"]["stock_column_widths_restored_after_restart"] = True
-            require(app.stocks.set("sz000628", "tag") == app.signal_tag_selects["dealer"].get() == "测试标签"
+            require(app.stocks.set("sz000628", "tag") == app.signal_tag_vars["dealer"].get() == "测试标签"
                     and app.config["tags"] == ["普通", "抓板", "测试标签"]
-                    and app.signal_tag_selects["board_ignition"].get() == "抓板", "重新打开后未恢复标签设置")
+                    and app.signal_tag_vars["board_ignition"].get() == "抓板", "重新打开后未恢复标签设置")
             report["checks"]["tag_settings_restored_after_restart"] = True
             require((root.winfo_width(), root.winfo_height()) == expected_size,
                     "重新打开后未恢复窗口尺寸")
