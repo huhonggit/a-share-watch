@@ -1,7 +1,6 @@
 """在可重建的子进程中计算行情，避免原生计算故障关闭盯盘主窗口。"""
 from concurrent.futures import CancelledError, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from datetime import timedelta
 from multiprocessing import get_context
 import os
 from queue import Empty, LifoQueue
@@ -9,28 +8,7 @@ from threading import Lock
 from time import monotonic
 
 from crash_log import install_crash_logging
-from signal_results import prepare_result
-
-
-def calculate_quote(formula, period, snapshot, tolerance, imports, enabled, context=None, started=None):
-    if period == "daily":
-        calculation = result = formula.calculate(snapshot)
-    else:
-        calculation = formula.calculate(snapshot, tolerance)
-        result = calculation[0]
-    for imported in imports:
-        if imported.period == period:
-            try:
-                imported.calculate(snapshot, enabled, result)
-            except Exception as error:
-                for key in imported.labels.keys() & enabled:
-                    result.errors[key] = str(error)
-    if context is None:
-        return calculation
-    if started is not None:
-        allow, cooldown, state, baselines, now = context
-        context = (allow, cooldown, state, baselines, now + timedelta(seconds=monotonic() - started))
-    return prepare_result(period, snapshot, calculation, enabled, formula.digest, imports, context)
+from signal_results import calculate_quote
 
 
 class FormulaWorkers:

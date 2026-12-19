@@ -5,3 +5,6 @@ __pycache__/
 .build-venv313/
 .build/
 dist/
+android/.gradle/
+android/local.properties
+android/app/build/

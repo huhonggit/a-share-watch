@@ -11,6 +11,23 @@ A 股盯盘是面向 Windows 的桌面工具，用于监控沪、深、北 A 股
 
 ## 使用方式
 
+### Android
+
+安装 `dist/android/AShareWatch-Android.apk`。应用支持 Android 8.0（API 26）及以上的 ARM 和 x86-64 设备。
+
+- **自选**支持按代码、名称或拼音搜索。也可从系统文件选择器导入通达信 `ZXG.blk` 或股票代码 TXT。点击卡片查看分时、支撑阻力和大单雷达，长按编辑自选、标签和启停状态。
+- **信号**可启用内置、抓板或 TXT 导入公式。股票与信号使用同一个标签时才触发提醒。**记录**可按股票或信号搜索，保留最近 72 小时、最多 500 条。
+- **设置**可编辑自定义标签、轮询和提醒方式。启动盯盘会显示 Android 常驻通知，可从应用或通知停止。Android 13 及以上需授予通知权限才能收到系统提醒。语音使用手机的文字转语音引擎。
+- Android 版使用应用私有存储。本机 Windows 安装目录探测、桌面通达信切股联动和 Windows 托盘仅适用于桌面版。
+
+构建需 JDK 11 和 Android SDK Platform 34。设置 `JAVA_HOME` 和 `ANDROID_HOME` 后，在项目根目录运行以下命令。Gradle 首次运行需联网下载构建依赖及 [Chaquopy](https://chaquo.com/chaquopy/doc/current/android.html) Python 运行时，生成的是供直接安装测试的调试签名 APK。
+
+```powershell
+.\build-android.ps1 -Lint
+```
+
+也可用 `-Gradle` 指定本机已安装的 Gradle 7.5 或 7.5.1 可执行文件。
+
 ### 运行发布版
 
 1. 在 64 位 Windows 10 或 11 上，打开 `dist` 下对应的发布目录，双击 `A股盯盘.exe`。程序内置 Python、Tk、指标公式和股票目录。

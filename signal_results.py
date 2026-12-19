@@ -1,6 +1,8 @@
 """后台进程生成提醒和显示摘要，主窗口只接收已完成的结果。"""
 from dataclasses import dataclass, field
+from datetime import timedelta
 import math
+from time import monotonic
 
 from daily import DAILY_SIGNALS, DailyAlertGate, daily_is_fresh
 from engine import BOARD_SIGNALS, SIGNALS, AlertGate, truth
@@ -14,6 +16,27 @@ class SignalResult:
     baselines: set = field(default_factory=set)
     support: float = 0.
     resistance: float = 0.
+
+
+def calculate_quote(formula, period, snapshot, tolerance, imports, enabled, context=None, started=None):
+    if period == "daily":
+        calculation = result = formula.calculate(snapshot)
+    else:
+        calculation = formula.calculate(snapshot, tolerance)
+        result = calculation[0]
+    for imported in imports:
+        if imported.period == period:
+            try:
+                imported.calculate(snapshot, enabled, result)
+            except Exception as error:
+                for key in imported.labels.keys() & enabled:
+                    result.errors[key] = str(error)
+    if context is None:
+        return calculation
+    if started is not None:
+        allow, cooldown, state, baselines, now = context
+        context = (allow, cooldown, state, baselines, now + timedelta(seconds=monotonic() - started))
+    return prepare_result(period, snapshot, calculation, enabled, formula.digest, imports, context)
 
 
 def signal_change(price, previous):

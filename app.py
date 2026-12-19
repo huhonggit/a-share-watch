@@ -42,6 +42,7 @@ from stock_search import StockSearch
 from app_paths import DATA_DIR, prepare_data_directory, default_daily_formula_paths, default_formula_paths, persistent_icon_path, resource_path
 from daily import DAILY_SIGNALS, GOLDEN_AMOUNT_SIGNALS, GOLDEN_EXTRA_SIGNALS, RETIRED_DAILY_SIGNALS, ZXNH_PERIOD, DailyFormula
 from market_process import MarketClient
+from market_schedule import next_poll_open
 from history_store import AlertHistoryWriter, HistoryStore
 from windows_shell import TaskbarIdentity, WindowResizeRedraw, WindowsTray, fit_initial_window, normalize_window_size, show_alert_window
 from windows_shell import set_startup_enabled, startup_enabled
@@ -102,24 +103,6 @@ def load_json(path, default):
 
 def datetime_display(timestamp):
     return f"{timestamp[4:6]}-{timestamp[6:8]} {timestamp[8:10]}:{timestamp[10:12]}:{timestamp[12:]}"
-
-
-def next_poll_open(now):
-    morning = now.replace(hour=9, minute=30, second=0, microsecond=0)
-    lunch = morning.replace(hour=11)
-    afternoon = morning.replace(hour=13, minute=0)
-    close = afternoon.replace(hour=15)
-    if now.weekday() < 5:
-        if morning <= now < lunch or afternoon <= now < close:
-            return None
-        if lunch <= now < afternoon:
-            return afternoon
-        if now < morning:
-            return morning
-        morning += timedelta(days=1)
-    while morning.weekday() >= 5:
-        morning += timedelta(days=1)
-    return morning
 
 
 def poll_delay(interval, started, now=None):

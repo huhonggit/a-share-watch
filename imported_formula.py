@@ -116,8 +116,8 @@ class ImportedBoardFormula:
     name = BOARD_FORMULA_NAME
     period = "minute"
 
-    def __init__(self, removed=()):
-        self.formula = BoardFormula(board_formula_path())
+    def __init__(self, removed=(), *, path=None):
+        self.formula = BoardFormula(path or board_formula_path())
         self.digest = hashlib.sha256(self.formula.text.encode("utf-8")).hexdigest()[:24]
         self.labels = {key: label for key, label in BOARD_SIGNALS.items() if key not in removed}
 
@@ -128,8 +128,8 @@ class ImportedBoardFormula:
         result.context.update(signals.context)
 
 
-def compile_imports(entries):
+def compile_imports(entries, *, board_path=None):
     if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
         raise ValueError("导入公式列表格式无效")
-    return tuple(ImportedBoardFormula(entry.get("removed", ())) if entry.get("preset") == "board"
+    return tuple(ImportedBoardFormula(entry.get("removed", ()), path=board_path) if entry.get("preset") == "board"
                  else ImportedFormula(**entry) for entry in entries)

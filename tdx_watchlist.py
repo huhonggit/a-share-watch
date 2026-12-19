@@ -32,8 +32,12 @@ def read_watchlist(root):
     path = Path(root) / WATCHLIST
     if not path.is_file():
         raise ValueError(f"所选目录缺少 {WATCHLIST}，请选择通达信根目录。")
+    return parse_watchlist(read_text(path))
+
+
+def parse_watchlist(text):
     codes, skipped = {}, 0
-    for line in read_text(path).splitlines():
+    for line in text.splitlines():
         value = line.strip()
         if not value:
             continue
