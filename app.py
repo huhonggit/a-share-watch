@@ -47,7 +47,8 @@ from windows_shell import TaskbarIdentity, WindowResizeRedraw, WindowsTray, fit_
 from windows_shell import set_startup_enabled, startup_enabled
 
 DEFAULT_TAG = "普通"
-BOARD_TAG = "打板"
+BOARD_TAG = "抓板"
+LEGACY_BOARD_TAG = "打板"
 DEFAULT_TAGS = (DEFAULT_TAG, BOARD_TAG)
 STOCK_COLUMNS = (
     ("tag", "股票标签", 120),
@@ -58,9 +59,9 @@ STOCK_COLUMNS = (
 )
 DEFAULTS = {
     "tags": list(DEFAULT_TAGS), "signal_tags": {},
-    "settings_version": 16, "stocks": [], "signals": list(SIGNALS), "imported_formulas": [], "signal_aliases": BUILTIN_DEFAULT_SIGNAL_ALIASES,
+    "settings_version": 17, "stocks": [], "signals": list(SIGNALS), "imported_formulas": [], "signal_aliases": BUILTIN_DEFAULT_SIGNAL_ALIASES,
     "data_source": "public", "tdx_watchlist_root": "",
-    "interval": 20, "cooldown": 180, "tolerance": 0.3, "duration": 12,
+    "interval": 3, "cooldown": 10, "tolerance": 0.3, "duration": 8,
     "sound": True, "native": True, "speech": False,
     "speech_volume": 100, "speech_speed": "1",
     "popup_position": "右下角",
@@ -221,10 +222,16 @@ class App:
             if config.get("settings_version", 1) < 14:
                 self.config["signal_aliases"] = {**BUILTIN_DEFAULT_SIGNAL_ALIASES, **self.config["signal_aliases"]}
             self.imports = compile_imports(self.config["imported_formulas"])
+            migrate_board_tag = config.get("settings_version", 1) < 17
             tags = self.config["tags"]
             saved_tags = [tag.strip() for tag in tags if isinstance(tag, str) and tag.strip()] if isinstance(tags, list) else []
+            if migrate_board_tag:
+                saved_tags = [BOARD_TAG if tag == LEGACY_BOARD_TAG else tag for tag in saved_tags]
             tags = self.config["tags"] = list(dict.fromkeys([*DEFAULT_TAGS, *saved_tags]))
             signal_tags = self.config["signal_tags"]
+            if migrate_board_tag and isinstance(signal_tags, dict):
+                signal_tags = {key: BOARD_TAG if tag == LEGACY_BOARD_TAG else tag
+                               for key, tag in signal_tags.items()}
             self.config["signal_tags"] = {
                 key: signal_tags[key] for key in self.signal_labels()
                 if key in signal_tags and signal_tags[key] in tags and signal_tags[key] != DEFAULT_TAG
@@ -233,6 +240,8 @@ class App:
                 for stock in self.config["stocks"]:
                     if isinstance(stock, dict):
                         stock.pop("short_term", None)
+                        if migrate_board_tag and stock.get("tag") == LEGACY_BOARD_TAG:
+                            stock["tag"] = BOARD_TAG
                         if stock.get("tag") not in tags:
                             stock.pop("tag", None)
             if isinstance(self.config["signals"], list):

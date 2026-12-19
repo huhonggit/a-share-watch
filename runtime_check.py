@@ -372,7 +372,7 @@ def run_self_test(report_path):
                                    minute="0932", opens=[10] * 3, highs=[10, 10.001, 10.002], lows=[10] * 3)
             require("board_ignition" not in app.signal_vars and app.formula.board is None, "抓板信号不应默认加载")
             app.board_import_button.invoke()
-            require(app.signal_tag_selects["board_ignition"].get() == "打板", "抓板信号未自动选择打板标签")
+            require(app.signal_tag_selects["board_ignition"].get() == "抓板", "抓板信号未自动选择抓板标签")
             from formula_workers import calculate_quote
             board_values = calculate_quote(app.formula, "minute", board_sample, .3, app.imports,
                                            frozenset(app.config["signals"]))[0]
@@ -640,7 +640,7 @@ def run_self_test(report_path):
             app.tabs.select(app.watch_tab)
             root.update()
             editor = app.tag_editor
-            for tag in ("普通", "打板"):
+            for tag in ("普通", "抓板"):
                 require(all(child.winfo_class() != "TButton" for child in editor.chips[tag].winfo_children()),
                         f"默认标签「{tag}」仍显示删除按钮")
             editor.add_button.invoke()
@@ -652,7 +652,7 @@ def run_self_test(report_path):
                     "默认标签与新增标签的宽高不一致")
             stock_select = app.stocks.tag_selects["sz000628"]
             signal_select = app.signal_tag_selects["dealer"]
-            require(stock_select["values"] == signal_select["values"] == ("普通", "打板", "测试标签"),
+            require(stock_select["values"] == signal_select["values"] == ("普通", "抓板", "测试标签"),
                     "标签设置未同步到两个选择器")
             with patch.object(app.radar, "open") as open_radar:
                 stock_select.set("测试标签")
@@ -682,8 +682,8 @@ def run_self_test(report_path):
                     "重新打开后未恢复股票表列宽")
             report["checks"]["stock_column_widths_restored_after_restart"] = True
             require(app.stocks.set("sz000628", "tag") == app.signal_tag_selects["dealer"].get() == "测试标签"
-                    and app.config["tags"] == ["普通", "打板", "测试标签"]
-                    and app.signal_tag_selects["board_ignition"].get() == "打板", "重新打开后未恢复标签设置")
+                    and app.config["tags"] == ["普通", "抓板", "测试标签"]
+                    and app.signal_tag_selects["board_ignition"].get() == "抓板", "重新打开后未恢复标签设置")
             report["checks"]["tag_settings_restored_after_restart"] = True
             require((root.winfo_width(), root.winfo_height()) == expected_size,
                     "重新打开后未恢复窗口尺寸")

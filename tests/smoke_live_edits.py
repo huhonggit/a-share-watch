@@ -40,7 +40,7 @@ def smoke():
         root.report_callback_exception = lambda *error: errors.append(str(error[1]))
         app = App(root, path, auto_start=False)
         root.update()
-        assert app.config["tags"] == ["普通", "打板"]
+        assert app.config["tags"] == ["普通", "抓板"]
         assert all(app.stocks.set(code, "tag") == "普通" for code in (first, second))
         assert all(select.get() == "普通" for select in app.signal_tag_selects.values())
         calls, delivered = Counter(), []
@@ -167,7 +167,7 @@ def smoke():
             editor.add_button.invoke()
             editor.entry.insert(0, " 短线 ")
             editor.entry.event_generate("<FocusOut>")
-            assert app.config["tags"] == ["普通", "打板", "短线"]
+            assert app.config["tags"] == ["普通", "抓板", "短线"]
             assert "普通" in editor.chips and "短线" in editor.chips
             long_tag = "用于验证标签区域在宽标签添加后仍按相同宽度和高度整齐换行的标签"
             editor.add_button.invoke()
@@ -186,7 +186,7 @@ def smoke():
             app.pending_popup_events.append(dict(delayed[0], detail="before-switch"))
             stock_select = app.stocks.tag_selects[added]
             signal_select = app.signal_tag_selects["moneybag"]
-            assert stock_select["values"] == signal_select["values"] == ("普通", "打板", "短线")
+            assert stock_select["values"] == signal_select["values"] == ("普通", "抓板", "短线")
             with patch.object(app.radar, "open") as radar:
                 stock_select.set("短线")
                 stock_select.event_generate("<<ComboboxSelected>>")
@@ -235,9 +235,9 @@ def smoke():
             remove = next(child for child in editor.chips["短线"].winfo_children() if isinstance(child, ttk.Button))
             remove.invoke()
             pump(root, lambda: not app.busy)
-            assert app.config["tags"] == ["普通", "打板"] and "moneybag" not in app.config["signal_tags"]
+            assert app.config["tags"] == ["普通", "抓板"] and "moneybag" not in app.config["signal_tags"]
             assert stock_select.get() == signal_select.get() == "普通"
-            assert stock_select["values"] == signal_select["values"] == ("普通", "打板")
+            assert stock_select["values"] == signal_select["values"] == ("普通", "抓板")
             assert all(ref() is None for ref in picker_variables)
             with ThreadPoolExecutor(1) as collector:
                 collector.submit(gc.collect).result(timeout=5)
