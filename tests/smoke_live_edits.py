@@ -27,17 +27,22 @@ from test_engine import sample
 
 def smoke():
     first, second, added, replacement = "sh600000", "sz000628", "sh600519", "sz000001"
-    stocks = [{"code": code, "name": code, "enabled": True} for code in (first, second)]
+    stocks = [{"code": code, "name": code, "enabled": True, "short_term": code == first}
+              for code in (first, second)]
     now = datetime(2026, 12, 1, 10, 0, tzinfo=CHINA)
     with tempfile.TemporaryDirectory() as directory, ExitStack() as stack:
         path = Path(directory)
-        atomic_json(path / "settings.json", dict(DEFAULTS, stocks=stocks, signals=["moneybag", "accumulate"],
+        atomic_json(path / "settings.json", dict(DEFAULTS, settings_version=14, tags=["普通"], stocks=stocks,
+                    signals=["moneybag", "accumulate"], short_term_signals=["moneybag"],
                     interval=3600, native=False, sound=False))
         root = tk.Tk()
         errors = []
         root.report_callback_exception = lambda *error: errors.append(str(error[1]))
         app = App(root, path, auto_start=False)
         root.update()
+        assert app.config["tags"] == ["普通", "打板"]
+        assert all(app.stocks.set(code, "tag") == "普通" for code in (first, second))
+        assert all(select.get() == "普通" for select in app.signal_tag_selects.values())
         calls, delivered = Counter(), []
         picker_variables = []
         lock = threading.Lock()
@@ -158,26 +163,39 @@ def smoke():
             assert not any(e["signal"] == "board_ignition" for e in delivered)
             assert any(e["code"] == added and e["signal"] == "moneybag" for e in delivered)
 
-            # A pending ordinary alert must not follow a stock into the short-term group.
+            editor = app.tag_editor
+            editor.add_button.invoke()
+            editor.entry.insert(0, " 短线 ")
+            editor.entry.event_generate("<FocusOut>")
+            assert app.config["tags"] == ["普通", "打板", "短线"]
+            assert "普通" in editor.chips and "短线" in editor.chips
+            long_tag = "用于验证标签区域在宽标签添加后仍按相同宽度和高度整齐换行的标签"
+            editor.add_button.invoke()
+            editor.entry.insert(0, long_tag)
+            editor.entry.event_generate("<FocusOut>")
+            root.update()
+            widgets = (*editor.chips.values(), editor.add_button)
+            assert len({(widget.winfo_width(), widget.winfo_height()) for widget in widgets}) == 1
+            assert all(widget.winfo_x() + widget.winfo_width() <= editor.winfo_width() for widget in widgets)
+            assert editor.add_button.winfo_y() > editor.chips["普通"].winfo_y()
+            next(child for child in editor.chips[long_tag].winfo_children() if isinstance(child, ttk.Button)).invoke()
+            root.update()
+
+            # A queued alert is invalidated when the stock moves to another tag.
             root.grab_set()
             app.pending_popup_events.append(dict(delayed[0], detail="before-switch"))
-            row = app.signal_checks["moneybag"].grid_info()["row"]
-            short_check = app.signal_rows.grid_slaves(row=row, column=2)[0]
+            stock_select = app.stocks.tag_selects[added]
+            signal_select = app.signal_tag_selects["moneybag"]
+            assert stock_select["values"] == signal_select["values"] == ("普通", "打板", "短线")
             with patch.object(app.radar, "open") as radar:
-                check = app.stocks.quote_labels[added, "short_term"]
-                image = check.cget("image")
-                assert image == short_check.cget("image")
-                assert root.tk.call("image", "width", image) == root.tk.call("image", "height", image)
-                assert root.tk.getboolean(root.tk.call(image, "transparency", "get", 0, 0))
-                check.event_generate("<ButtonPress-1>", x=20, y=10, time=2000)
-                check.event_generate("<ButtonRelease-1>", x=20, y=10, time=2030)
-                root.update()
+                stock_select.set("短线")
+                stock_select.event_generate("<<ComboboxSelected>>")
                 radar.assert_not_called()
-            assert app.stock_by_code[added]["short_term"] and app.stocks.set(added, "short_term")
-            assert check.cget("image") == short_check.cget("selectimage")
+            assert app.stock_by_code[added]["tag"] == app.stocks.set(added, "tag") == "短线"
             assert not app.pending_popup_events
-            short_check.invoke()
-            assert app.config["short_term_signals"] == ["moneybag"]
+            signal_select.set("短线")
+            signal_select.event_generate("<<ComboboxSelected>>")
+            assert app.config["signal_tags"]["moneybag"] == "短线"
             root.grab_release()
             pump(root, lambda: not app.busy and not app.pending_popup_events)
             delivered.clear()
@@ -185,7 +203,7 @@ def smoke():
             pump(root, lambda: not app.busy and not app.pending_popup_events)
             assert {(e["code"], e["signal"]) for e in delivered} == {
                 (added, "moneybag"), (replacement, "accumulate")}
-            assert app.stocks.set(added, "short_term")
+            assert app.stocks.set(added, "tag") == "短线"
 
             # Restart while an old calculation for the same code still owns its slot.
             old_entered, old_release = block_next(added)
@@ -210,9 +228,16 @@ def smoke():
                 dialog.destroy()
                 app.signal_checks["moneybag"].invoke()
                 assert app.signal_vars["moneybag"].get()
-                short_check.invoke()
-                assert app.short_term_vars["moneybag"].get()
+                signal_select.current(0)
+                signal_select.event_generate("<<ComboboxSelected>>")
+                assert signal_select.get() == "短线"
                 assert app.config == saved
+            remove = next(child for child in editor.chips["短线"].winfo_children() if isinstance(child, ttk.Button))
+            remove.invoke()
+            pump(root, lambda: not app.busy)
+            assert app.config["tags"] == ["普通", "打板"] and "moneybag" not in app.config["signal_tags"]
+            assert stock_select.get() == signal_select.get() == "普通"
+            assert stock_select["values"] == signal_select["values"] == ("普通", "打板")
             assert all(ref() is None for ref in picker_variables)
             with ThreadPoolExecutor(1) as collector:
                 collector.submit(gc.collect).result(timeout=5)

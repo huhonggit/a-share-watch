@@ -130,6 +130,72 @@ class ElementCheckbutton(tk.Checkbutton):
             self._variable.trace_remove("write", self._trace)
 
 
+class TagEditor(ttk.Frame):
+    """标签随窗口宽度换行，输入回车或失焦时提交。"""
+
+    def __init__(self, parent, tags, protected_tags, add_tag, remove_tag):
+        super().__init__(parent)
+        self.protected_tags = protected_tags
+        self.add_tag, self.remove_tag = add_tag, remove_tag
+        self.chips = {}
+        self.editing = False
+        self.add_button = ttk.Button(self, text="+ 新增标签", style="TagAdd.TButton", command=self.show_input)
+        self.entry = ttk.Entry(self, width=12)
+        self.entry.bind("<Return>", self.finish_input)
+        self.entry.bind("<FocusOut>", self.finish_input)
+        self.entry.bind("<Escape>", lambda _: self.cancel_input())
+        self.bind("<Configure>", self.layout_tags)
+        self.set_tags(tags)
+
+    def set_tags(self, tags):
+        for tag in self.chips.keys() - set(tags):
+            self.chips.pop(tag).destroy()
+        for tag in tags:
+            if tag in self.chips:
+                continue
+            chip = self.chips[tag] = ttk.Frame(self, style="Tag.TFrame", padding=(8, 3))
+            if tag not in self.protected_tags:
+                ttk.Button(chip, text="×", style="TagClose.TButton", command=lambda tag=tag: self.remove_tag(tag)).pack(
+                    side="right", padx=(4, 0))
+            ttk.Label(chip, text=tag, style="Tag.TLabel", wraplength=420).pack(side="left")
+        self.after_idle(self.layout_tags)
+
+    def layout_tags(self, _=None):
+        width = self.winfo_width()
+        editor = self.entry if self.editing else self.add_button
+        controls = (*self.chips.values(), self.add_button, self.entry)
+        item_width = min(width, max(widget.winfo_reqwidth() for widget in controls))
+        item_height = max(widget.winfo_reqheight() for widget in controls)
+        x = y = 0
+        for widget in (*self.chips.values(), editor):
+            if x and x + item_width > width:
+                x, y = 0, y + item_height + 6
+            widget.place(x=x, y=y, width=item_width, height=item_height)
+            x += item_width + 8
+        self.configure(height=y + item_height)
+
+    def show_input(self):
+        self.editing = True
+        self.add_button.place_forget()
+        self.layout_tags()
+        self.entry.focus_set()
+
+    def cancel_input(self):
+        self.editing = False
+        self.entry.place_forget()
+        self.entry.delete(0, "end")
+        self.layout_tags()
+        return "break"
+
+    def finish_input(self, _):
+        if self.editing:
+            tag = self.entry.get().strip()
+            self.cancel_input()
+            if tag:
+                self.add_tag(tag)
+        return "break"
+
+
 def _button_image(root, fill, outline):
     """九宫格缩放的小圆角背景，沿用 ttk 按钮的键盘、焦点与禁用行为。"""
     image = tk.PhotoImage(master=root, width=16, height=16)
@@ -181,6 +247,14 @@ def apply_theme(root, stock_row_height):
     style.map("Danger.TButton", foreground=[("disabled", WHITE), ("!disabled", WHITE)])
     style.configure("Compact.Danger.TButton", padding=(8, 3), width=0)
     style.configure("Compact.Accent.TButton", padding=(8, 3), width=0)
+    _button_style(root, style, "TagClose.TButton", [(PRIMARY_LIGHT, PRIMARY_LIGHT), (PRIMARY, PRIMARY),
+                  (PRIMARY_PRESSED, PRIMARY_PRESSED), (PRIMARY, PRIMARY), (PRIMARY_LIGHT, PRIMARY_LIGHT)])
+    style.configure("TagClose.TButton", padding=(3, 0), width=0)
+    style.map("TagClose.TButton", foreground=[("active", WHITE), ("focus", WHITE), ("!disabled", PRIMARY)])
+    style.configure("TagAdd.TButton", padding=(8, 4), width=0)
+    style.configure("Tag.TFrame", background=PRIMARY_LIGHT, borderwidth=1, relief="solid", bordercolor="#d9ecff",
+                    lightcolor="#d9ecff", darkcolor="#d9ecff")
+    style.configure("Tag.TLabel", background=PRIMARY_LIGHT, foreground=PRIMARY)
     for name in ("TEntry", "TSpinbox", "TCombobox"):
         style.configure(name, fieldbackground=WHITE, foreground=REGULAR, insertcolor=TEXT,
                         bordercolor=BORDER, lightcolor=WHITE, darkcolor=WHITE, borderwidth=1,
@@ -188,6 +262,7 @@ def apply_theme(root, stock_row_height):
         style.map(name, fieldbackground=[("disabled", BG), ("readonly", WHITE)],
                   foreground=[("disabled", DISABLED)], bordercolor=[("focus", PRIMARY), ("active", DISABLED)],
                   lightcolor=[("focus", PRIMARY)], darkcolor=[("focus", PRIMARY)])
+    style.configure("Tag.TCombobox", padding=(8, 3))
     style.configure("Treeview", rowheight=29, font=FONT, background=WHITE, fieldbackground=WHITE,
                     foreground=REGULAR, borderwidth=1, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
                     relief="solid")

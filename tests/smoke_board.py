@@ -4,8 +4,10 @@ import json
 import sys
 import tempfile
 import tkinter as tk
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
+from tkinter import ttk
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -19,6 +21,7 @@ from test_board_formula import sample
 def smoke():
     now = datetime(2026, 11, 25, 9, 33, 30, tzinfo=CHINA)
     s = sample([10, 10.001, 10.002], [100, 200, 300])
+    ordinary_code = "sz000001"
     s.quote_time = "20261125093330"
     prefix = copy.deepcopy(s)
     for field in ("closes", "volumes", "averages", "minutes", "opens", "highs", "lows"):
@@ -29,17 +32,24 @@ def smoke():
         atomic_json(path / "settings.json", dict(DEFAULTS, settings_version=9, interval=3600,
             signals=["moneybag", "board_ignition"], native=False, sound=False,
             history_hidden_types=["运行", "主力扫板", "突破（分时）(抓板)"],
-            stocks=[{"code": s.code, "name": "起爆测试", "enabled": True}]))
+            stocks=[{"code": s.code, "name": "起爆测试", "enabled": True},
+                    {"code": ordinary_code, "name": "普通股票", "enabled": True}]))
         root = tk.Tk()
         app = App(root, path, auto_start=False)
         try:
             root.update()
             assert app.formula.board is None and not (BOARD_SIGNALS.keys() & app.signal_vars.keys())
+            assert app.config["tags"] == ["普通", "打板"]
             app.board_import_button.invoke()
             app.delete_imported_signal("board_full")
             assert "board_full" not in app.signal_vars
             app.board_import_button.invoke()
             app.board_import_button.invoke()
+            for tag in ("普通", "打板"):
+                assert not any(isinstance(child, ttk.Button) for child in app.tag_editor.chips[tag].winfo_children())
+                app.remove_tag(tag)
+            assert app.config["tags"] == ["普通", "打板"]
+            assert app.signal_tag_selects["moneybag"].get() == "普通"
             assert len(app.imports) == 1
             assert set(app.config["signals"]) == {"moneybag", *BOARD_SIGNALS, *GOLDEN_EXTRA_SIGNALS} - set(RETIRED_DAILY_SIGNALS)
             assert "主力扫板" not in app.history_filter_vars
@@ -49,6 +59,7 @@ def smoke():
             for key, label in BOARD_SIGNALS.items():
                 assert label.endswith("(抓板)")
                 assert app.signal_checks[key].cget("text") == BUILTIN_ORIGINAL_SIGNAL_NAMES[key]
+                assert app.signal_tag_selects[key].get() == "打板"
                 assert label in app.history_filter_checks
             assert not app.signal_vars["dealer"].get(), "升级不能改动原有信号的选择"
             for widgets in (app.history_filter_checks,):
@@ -58,12 +69,15 @@ def smoke():
             for key, variable in app.signal_vars.items():
                 variable.set(key == "board_ignition")
             app.read_settings()
-            with patch.object(app.market, "minute", return_value=prefix) as fetch, \
+            stock_select = app.stocks.tag_selects[s.code]
+            stock_select.set("打板")
+            stock_select.event_generate("<<ComboboxSelected>>")
+            with patch.object(app.market, "minute", side_effect=lambda code: replace(prefix, code=code)) as fetch, \
                  patch("engine.china_now", return_value=now), patch("app.china_now", return_value=now):
                 app.start()
                 pump(root, lambda: not app.busy)
                 assert not app.popups
-                fetch.return_value = s
+                fetch.side_effect = lambda code: replace(s, code=code)
                 app.poll()
                 pump(root, lambda: not app.busy)
                 assert len(app.popups) == 1
@@ -75,6 +89,7 @@ def smoke():
                 rows = [row for row in app.history_store.load() if row.get("event")]
                 assert len(rows) == 1 and rows[0]["signal"] == "起爆（分时）(抓板)"
                 event = rows[0]["event"]
+                assert event["code"] == s.code and ordinary_code in app.snapshots
                 assert event["indicator"]["indicator_file"] == "抓板起爆分时.txt"
                 app.poll()
                 pump(root, lambda: not app.busy)
@@ -85,11 +100,17 @@ def smoke():
                 app.stop()
         finally:
             app.close()
+        settings_path = path / "settings.json"
+        saved = json.loads(settings_path.read_text(encoding="utf-8"))
+        saved["tags"].remove("打板")
+        atomic_json(settings_path, saved)
         root = tk.Tk()
         app = App(root, path, auto_start=False)
         try:
             root.update()
+            assert app.config["tags"] == ["普通", "打板"]
             assert "board_ignition" not in app.signal_vars and "board_full" in app.signal_vars
+            assert app.signal_tag_selects["board_full"].get() == "打板"
             assert not app.history_filter_vars["起爆（分时）(抓板)"].get()
             assert app.config["signals"] == [], "再次启动不能重新勾选已关闭的新信号"
             assert any(row.get("event", {}).get("signal") == "board_ignition" for row in app.history_store.load())

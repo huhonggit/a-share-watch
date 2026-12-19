@@ -4,7 +4,6 @@ import tkinter as tk
 from tkinter import ttk
 from sparkline import geometry, make_series, valid_price
 from bordered_table import BorderedTreeview
-from ui_theme import checkbox_images
 
 STOCK_ROW_HEIGHT = 50
 
@@ -17,10 +16,12 @@ def quote_color(current, previous):
 
 
 class StockTable(BorderedTreeview):
-    def __init__(self, master, **kwargs):
+    def __init__(self, master, *, tags, change_tag, **kwargs):
         super().__init__(master, **kwargs)
         self.code_labels = {}
-        self.check_images = checkbox_images(self._root())
+        self.tag_options = tags
+        self.change_tag = change_tag
+        self.tag_selects = {}
         self.quote_labels = {}
         self.quote_colors = {}
         self.sparkline_data = {}
@@ -57,6 +58,11 @@ class StockTable(BorderedTreeview):
                                         snapshot.previous if valid_price(snapshot.previous) else None)
         self.repaint_codes()
 
+    def set_tag_options(self, tags):
+        self.tag_options = tags
+        for select in self.tag_selects.values():
+            select.configure(values=tags)
+
     @staticmethod
     def _hide_overlay(widget):
         if getattr(widget, "_cell_bounds", None) is not None:
@@ -82,6 +88,8 @@ class StockTable(BorderedTreeview):
         retained = rows & (current | self._previous_rows)
         for row in set(self.code_labels) - retained:
             self.code_labels.pop(row).destroy()
+        for row in set(self.tag_selects) - retained:
+            self.tag_selects.pop(row).destroy()
         for key in list(self.quote_labels):
             if key[0] not in retained:
                 self.quote_labels.pop(key).destroy()
@@ -95,6 +103,9 @@ class StockTable(BorderedTreeview):
         for row, label in self.code_labels.items():
             if row not in visible:
                 self._hide_overlay(label)
+        for row, select in self.tag_selects.items():
+            if row not in visible:
+                self._hide_overlay(select)
         for (row, _), label in self.quote_labels.items():
             if row not in visible:
                 self._hide_overlay(label)
@@ -105,7 +116,7 @@ class StockTable(BorderedTreeview):
         style = ttk.Style(self)
         has_sparkline = "sparkline" in self["columns"]
         for row in visible:
-            self._paint_cell(row, "short_term", None, selected, style)
+            self._paint_tag(row)
             for column in ("code", "price", "change"):
                 color = "#000000" if column == "code" else self.quote_colors.get(row)
                 if row in selected:
@@ -114,6 +125,34 @@ class StockTable(BorderedTreeview):
                 self._paint_cell(row, column, color, selected, style)
             if has_sparkline:
                 self._paint_sparkline(row, selected, style)
+
+    def _paint_tag(self, row):
+        box = self.bbox(row, "tag")
+        select = self.tag_selects.get(row)
+        if not box or box[0] < 0 or box[0] + box[2] > self.winfo_width():
+            if select:
+                self._hide_overlay(select)
+            return
+        if select is None:
+            select = self.tag_selects[row] = ttk.Combobox(
+                self, style="Tag.TCombobox", state="readonly", values=self.tag_options)
+
+            def changed(_):
+                if not self.change_tag(row, select.get()) and self.exists(row):
+                    select.set(self.set(row, "tag"))
+
+            select.bind("<<ComboboxSelected>>", changed)
+            select.bind("<MouseWheel>", lambda event: self._relay(event, "<MouseWheel>"))
+        tag = self.set(row, "tag")
+        if select.get() != tag:
+            select.set(tag)
+        x, y, width, height = box
+        select_height = min(select.winfo_reqheight(), height - 2)
+        top = y + (height - select_height) // 2
+        if top + select_height >= self.winfo_height():
+            self._hide_overlay(select)
+            return
+        self._place_overlay(select, x + 5, top, width - 10, select_height)
 
     def _paint_sparkline(self, row, selected, style):
         box = self.bbox(row, "sparkline")
@@ -157,16 +196,15 @@ class StockTable(BorderedTreeview):
         labels, key = (self.code_labels, row) if column == "code" else (self.quote_labels, (row, column))
         box = self.bbox(row, column)
         label = labels.get(key)
-        checkbox = column == "short_term"
-        if ((not checkbox and not color) or not box or box[0] + box[2] <= 2 or box[0] >= self.winfo_width() - 1
+        if (not color or not box or box[0] + box[2] <= 2 or box[0] >= self.winfo_width() - 1
                 or box[1] >= self.winfo_height() - 1):
             if label:
                 self._hide_overlay(label)
             return
         if label is None:
-            label = tk.Label(self, anchor="center" if checkbox else "w", padx=3, borderwidth=0,
+            label = tk.Label(self, anchor="w", padx=3, borderwidth=0,
                              font=("Microsoft YaHei UI", 10), takefocus=False,
-                             cursor="hand2" if checkbox or column == "code" else "")
+                             cursor="hand2" if column == "code" else "")
             for sequence in ("<ButtonPress-1>", "<ButtonRelease-1>", "<B1-Motion>",
                              "<MouseWheel>", "<Button-3>"):
                 label.bind(sequence, lambda event, seq=sequence: self._relay(event, seq))
@@ -174,10 +212,7 @@ class StockTable(BorderedTreeview):
         background = style.lookup("Treeview", "background", ("selected",) if row in selected else ()) or "white"
         appearance = (self.set(row, column), color, background)
         if getattr(label, "_cell_appearance", None) != appearance:
-            if checkbox:
-                label.configure(image=self.check_images["on" if appearance[0] else "off"], bg=background)
-            else:
-                label.configure(text=appearance[0], fg=color, bg=background)
+            label.configure(text=appearance[0], fg=color, bg=background)
             label._cell_appearance = appearance
         x, y, width, height = box
         self._place_overlay(label, x + 1, y, max(1, width - 2),
@@ -202,7 +237,7 @@ class StockTable(BorderedTreeview):
 
     def _pointer(self, event):
         self.configure(cursor="hand2" if self.identify_region(event.x, event.y) == "cell"
-                       and self.column(self.identify_column(event.x), "id") in ("short_term", "code", "name") else "")
+                       and self.column(self.identify_column(event.x), "id") in ("code", "name") else "")
 
     def _destroy(self, event):
         if event.widget is self and self._paint_timer is not None:

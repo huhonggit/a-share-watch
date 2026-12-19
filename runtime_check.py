@@ -57,7 +57,7 @@ def check_popup_burst(app):
     stamp = "20261118100130"
     minute_signals = ("moneybag", "accumulate", "board_ignition")
     keys = (*minute_signals, "golden_bull")
-    app.config.update(signals=list(keys), duration=3, speech=False, sound=False, native=False)
+    app.config.update(signals=list(keys), signal_tags={}, duration=3, speech=False, sound=False, native=False)
     app.running = True
     original_notify = app.notify
     received = Counter()
@@ -372,6 +372,7 @@ def run_self_test(report_path):
                                    minute="0932", opens=[10] * 3, highs=[10, 10.001, 10.002], lows=[10] * 3)
             require("board_ignition" not in app.signal_vars and app.formula.board is None, "抓板信号不应默认加载")
             app.board_import_button.invoke()
+            require(app.signal_tag_selects["board_ignition"].get() == "打板", "抓板信号未自动选择打板标签")
             from formula_workers import calculate_quote
             board_values = calculate_quote(app.formula, "minute", board_sample, .3, app.imports,
                                            frozenset(app.config["signals"]))[0]
@@ -430,7 +431,7 @@ def run_self_test(report_path):
                 root.update()
                 chart = app.stocks.sparkline_views["sz000628"]
                 require(chart.winfo_ismapped() and bool(chart.find_withtag("trace")), "分时简图未绘制")
-                require(app.stocks["columns"][:4] == ("short_term", "code", "name", "sparkline")
+                require(app.stocks["columns"][:4] == ("tag", "code", "name", "sparkline")
                         and app.stocks.bbox("sz000628")[3] == STOCK_ROW_HEIGHT,
                         "分时简图列位置或股票行高度错误")
                 require(all(app.stocks.quote_labels[("sz000628", column)].cget("fg") == color
@@ -638,14 +639,28 @@ def run_self_test(report_path):
                 report["checks"]["embedded_python_and_tk"] = True
             app.tabs.select(app.watch_tab)
             root.update()
-            check = app.stocks.quote_labels["sz000628", "short_term"]
+            editor = app.tag_editor
+            for tag in ("普通", "打板"):
+                require(all(child.winfo_class() != "TButton" for child in editor.chips[tag].winfo_children()),
+                        f"默认标签「{tag}」仍显示删除按钮")
+            editor.add_button.invoke()
+            editor.entry.insert(0, "测试标签")
+            editor.entry.event_generate("<FocusOut>")
+            root.update()
+            require(len({(widget.winfo_width(), widget.winfo_height())
+                         for widget in (*editor.chips.values(), editor.add_button)}) == 1,
+                    "默认标签与新增标签的宽高不一致")
+            stock_select = app.stocks.tag_selects["sz000628"]
+            signal_select = app.signal_tag_selects["dealer"]
+            require(stock_select["values"] == signal_select["values"] == ("普通", "打板", "测试标签"),
+                    "标签设置未同步到两个选择器")
             with patch.object(app.radar, "open") as open_radar:
-                check.event_generate("<ButtonPress-1>", x=20, y=10, time=12000)
-                check.event_generate("<ButtonRelease-1>", x=20, y=10, time=12030)
+                stock_select.set("测试标签")
+                stock_select.event_generate("<<ComboboxSelected>>")
                 root.update()
-                require(not open_radar.called and app.stocks.set("sz000628", "short_term"), "短线股票勾选失败")
-            row = app.signal_checks["dealer"].grid_info()["row"]
-            app.signal_rows.grid_slaves(row=row, column=2)[0].invoke()
+                require(not open_radar.called and app.stocks.set("sz000628", "tag") == "测试标签", "股票标签选择失败")
+            signal_select.set("测试标签")
+            signal_select.event_generate("<<ComboboxSelected>>")
             for key, width in {"code": 127, "opening": 188, "change": 165}.items():
                 app.stocks.column(key, width=width)
             app.save_stock_widths()
@@ -666,9 +681,10 @@ def run_self_test(report_path):
             require(all(app.stocks.column(key, "width") == width for key, width in saved_widths.items()),
                     "重新打开后未恢复股票表列宽")
             report["checks"]["stock_column_widths_restored_after_restart"] = True
-            require(app.stocks.set("sz000628", "short_term") and app.short_term_vars["dealer"].get(),
-                    "重新打开后未恢复短线股票或短线信号")
-            report["checks"]["short_term_choices_restored_after_restart"] = True
+            require(app.stocks.set("sz000628", "tag") == app.signal_tag_selects["dealer"].get() == "测试标签"
+                    and app.config["tags"] == ["普通", "打板", "测试标签"]
+                    and app.signal_tag_selects["board_ignition"].get() == "打板", "重新打开后未恢复标签设置")
+            report["checks"]["tag_settings_restored_after_restart"] = True
             require((root.winfo_width(), root.winfo_height()) == expected_size,
                     "重新打开后未恢复窗口尺寸")
             report["checks"]["window_size_restored_after_restart"] = True

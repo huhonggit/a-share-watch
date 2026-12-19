@@ -25,7 +25,7 @@ from datetime import timedelta
 from pathlib import Path
 from tkinter import filedialog, ttk
 from ui_theme import (BG, WHITE, PRIMARY, TEXT, REGULAR, MUTED, LINE,
-                      SUCCESS, WARNING, DANGER, ElementCheckbutton, apply_theme, dialogs as messagebox)
+                      SUCCESS, WARNING, DANGER, ElementCheckbutton, TagEditor, apply_theme, dialogs as messagebox)
 
 from engine import (AlertGate, BOARD_SIGNALS, BUILTIN_DEFAULT_SIGNAL_ALIASES, BUILTIN_ORIGINAL_SIGNAL_NAMES, Formula, SIGNALS, atomic_json, canonical_signal_label, china_now,
                     is_fresh, normalize_code)
@@ -46,16 +46,19 @@ from history_store import AlertHistoryWriter, HistoryStore
 from windows_shell import TaskbarIdentity, WindowResizeRedraw, WindowsTray, fit_initial_window, normalize_window_size, show_alert_window
 from windows_shell import set_startup_enabled, startup_enabled
 
+DEFAULT_TAG = "普通"
+BOARD_TAG = "打板"
+DEFAULT_TAGS = (DEFAULT_TAG, BOARD_TAG)
 STOCK_COLUMNS = (
-    ("short_term", "短线股票", 90),
+    ("tag", "股票标签", 120),
     ("code", "代码", 85), ("name", "股票 / 备注", 110), ("sparkline", "分时简图", 220), ("enabled", "监控", 100),
     ("price", "价格", 140), ("opening", "开盘价", 140), ("change", "当日涨幅", 140),
     ("support", "支撑", 140), ("resistance", "阻力", 140), ("time", "行情时间", 250),
     ("status", "状态", 155), ("daily", "日线信号 / 数据日期", 230),
 )
 DEFAULTS = {
-    "short_term_signals": [],
-    "settings_version": 14, "stocks": [], "signals": list(SIGNALS), "imported_formulas": [], "signal_aliases": BUILTIN_DEFAULT_SIGNAL_ALIASES,
+    "tags": list(DEFAULT_TAGS), "signal_tags": {},
+    "settings_version": 16, "stocks": [], "signals": list(SIGNALS), "imported_formulas": [], "signal_aliases": BUILTIN_DEFAULT_SIGNAL_ALIASES,
     "data_source": "public", "tdx_watchlist_root": "",
     "interval": 20, "cooldown": 180, "tolerance": 0.3, "duration": 12,
     "sound": True, "native": True, "speech": False,
@@ -199,7 +202,7 @@ class App:
                     self.config["signals"].append("golden_funds_entry")
                 self.config["signals"] = [key for key in self.config["signals"]
                                           if key not in RETIRED_DAILY_SIGNALS]
-            self.config["settings_version"] = 14
+            self.config["settings_version"] = DEFAULTS["settings_version"]
             self.config["data_source"] = "public"
             legacy_tdx_root = self.config.pop("tdx_dir", "")
             if not self.config["tdx_watchlist_root"] and isinstance(legacy_tdx_root, str):
@@ -209,6 +212,7 @@ class App:
             self.config.pop("tdx_auto_refresh", None)
             self.config.pop("formula", None)
             self.config.pop("history_height", None)
+            self.config.pop("short_term_signals", None)
             self.config["stock_column_widths"] = normalize_stock_widths(self.config.get("stock_column_widths"))
             self.config["window_size"] = normalize_window_size(self.config.get("window_size"))
             aliases = self.config["signal_aliases"]
@@ -217,11 +221,20 @@ class App:
             if config.get("settings_version", 1) < 14:
                 self.config["signal_aliases"] = {**BUILTIN_DEFAULT_SIGNAL_ALIASES, **self.config["signal_aliases"]}
             self.imports = compile_imports(self.config["imported_formulas"])
-            labels = self.signal_labels()
-            short_term = self.config["short_term_signals"]
-            self.config["short_term_signals"] = [
-                key for key in labels if key in short_term
-            ] if isinstance(short_term, list) else []
+            tags = self.config["tags"]
+            saved_tags = [tag.strip() for tag in tags if isinstance(tag, str) and tag.strip()] if isinstance(tags, list) else []
+            tags = self.config["tags"] = list(dict.fromkeys([*DEFAULT_TAGS, *saved_tags]))
+            signal_tags = self.config["signal_tags"]
+            self.config["signal_tags"] = {
+                key: signal_tags[key] for key in self.signal_labels()
+                if key in signal_tags and signal_tags[key] in tags and signal_tags[key] != DEFAULT_TAG
+            } if isinstance(signal_tags, dict) else {}
+            if isinstance(self.config["stocks"], list):
+                for stock in self.config["stocks"]:
+                    if isinstance(stock, dict):
+                        stock.pop("short_term", None)
+                        if stock.get("tag") not in tags:
+                            stock.pop("tag", None)
             if isinstance(self.config["signals"], list):
                 imported = {key for item in self.imports for key in item.labels}
                 self.config["signals"] = [key for key in self.config["signals"]
@@ -358,8 +371,6 @@ class App:
         codes = set()
         for stock in settings["stocks"]:
             code = normalize_code(stock["code"])
-            if not isinstance(stock.get("short_term", False), bool):
-                raise ValueError("短线股票设置格式错误")
             if code in codes or code != stock["code"] or not isinstance(stock.get("name"), str):
                 raise ValueError("股票重复或格式错误")
             codes.add(code)
@@ -416,6 +427,10 @@ class App:
         ttk.Label(market, text="行情数据").pack(side="left", padx=(0, 8))
         ttk.Label(market, text="公开分时 · 多线程获取", foreground=PRIMARY).pack(side="left")
         ttk.Label(market, text="分时与日线独立请求，股票支持代码、名称、拼音首字母检索", foreground=MUTED).pack(side="left", padx=12)
+        tag_settings = ttk.Labelframe(body, text="标签设置", padding=10)
+        tag_settings.pack(fill="x", pady=(0, 8))
+        self.tag_editor = TagEditor(tag_settings, self.config["tags"], DEFAULT_TAGS, self.add_tag, self.remove_tag)
+        self.tag_editor.pack(fill="x")
         self.formula_status = tk.StringVar()
         self.formula_status_label = ttk.Label(body, wraplength=1020, foreground=DANGER)
         group = ttk.Labelframe(body, text="盯盘股票（点击代码、名称或双击行查看大单雷达）", padding=10)
@@ -442,8 +457,9 @@ class App:
         self.stock_table_slot.pack(fill="x")
         self.stock_table_slot.pack_propagate(False)
         table = self.stock_table_panel = ttk.Frame(self.stock_table_slot)
-        self.stocks = StockTable(table, columns=columns, show="headings",
-                                   height=self.config["stock_rows"], selectmode="extended", style="Stocks.Treeview")
+        self.stocks = StockTable(table, columns=columns, show="headings", tags=self.config["tags"],
+                                 change_tag=self.change_stock_tag, height=self.config["stock_rows"],
+                                 selectmode="extended", style="Stocks.Treeview")
         for key, label, width in STOCK_COLUMNS:
             self.stocks.heading(key, text=label)
             self.stocks.column(key, width=self.config["stock_column_widths"].get(key, width), minwidth=45, stretch=False)
@@ -674,15 +690,12 @@ class App:
             return
         code = self.stocks.identify_row(event.y)
         column = self.stocks.column(self.stocks.identify_column(event.x), "id")
-        if column == "short_term":
-            self.save_watchlist([{**s, "short_term": not s.get("short_term", False)} if s["code"] == code else s
-                                 for s in self.config["stocks"]])
-        elif column in ("code", "name"):
+        if column in ("code", "name"):
             self.open_radar(code)
 
     def stock_double_clicked(self, event):
         if (self.stocks.identify_region(event.x, event.y) == "cell"
-                and self.stocks.column(self.stocks.identify_column(event.x), "id") != "short_term"):
+                and self.stocks.column(self.stocks.identify_column(event.x), "id") != "tag"):
             self.open_radar(self.stocks.identify_row(event.y))
 
     def open_radar(self, code):
@@ -734,6 +747,41 @@ class App:
     def checkbox(self, parent, text, variable, command=None):
         return ElementCheckbutton(parent, text=text, variable=variable,
                                   command=command or self.apply_choices)
+
+    def add_tag(self, tag):
+        if tag in self.config["tags"]:
+            self.status_var.set(f"标签「{tag}」已存在。")
+            return
+        if self.save_updates(tags=[*self.config["tags"], tag]):
+            self.refresh_tag_selectors()
+            self.status_var.set(f"已添加标签「{tag}」。")
+
+    def remove_tag(self, tag):
+        previous = self.config
+        if tag in DEFAULT_TAGS or tag not in previous["tags"]:
+            return
+        tags = [item for item in previous["tags"] if item != tag]
+        stocks = [{**stock, "tag": DEFAULT_TAG} if stock.get("tag") == tag else stock
+                  for stock in previous["stocks"]]
+        signal_tags = {key: value for key, value in previous["signal_tags"].items() if value != tag}
+        if not self.save_updates(tags=tags, stocks=stocks, signal_tags=signal_tags):
+            return
+        refresh = self.watchlist_changed(previous["stocks"])
+        self.refresh_tag_selectors()
+        if not self.signals_changed(previous) and self.running and refresh:
+            self.poll(only=refresh)
+        self.status_var.set(f"已删除标签「{tag}」，使用该标签的股票和信号已改为「{DEFAULT_TAG}」。")
+
+    def refresh_tag_selectors(self):
+        tags = self.config["tags"]
+        self.tag_editor.set_tags(tags)
+        self.stocks.set_tag_options(tags)
+        self.restore_signal_tags()
+
+    def restore_signal_tags(self):
+        for key, select in self.signal_tag_selects.items():
+            select.configure(values=self.config["tags"])
+            select.set(self.config["signal_tags"].get(key, DEFAULT_TAG))
 
     def signal_labels(self):
         return {**SIGNALS, **{key: label if key in BOARD_SIGNALS else f"{label}（{formula.name}）"
@@ -799,8 +847,8 @@ class App:
         for child in table.winfo_children():
             child.destroy()
         self.signal_vars, self.signal_checks = {}, {}
-        self.short_term_vars = {}
-        for column, heading in enumerate(("信号", "别名", "短线信号", "周期", "来源 TXT", "操作")):
+        self.signal_tag_selects = {}
+        for column, heading in enumerate(("信号", "别名", "信号标签", "周期", "来源 TXT", "操作")):
             ttk.Label(table, text=heading).grid(row=0, column=column, sticky="w", padx=10, pady=6)
         for column in (0, 1, 4):
             table.columnconfigure(column, weight=1)
@@ -824,9 +872,12 @@ class App:
             check = self.checkbox(table, original, variable)
             check.grid(row=row, column=0, sticky="w", padx=10, pady=3)
             self.signal_checks[key] = check
-            short_term = tk.BooleanVar(value=key in self.config["short_term_signals"])
-            self.short_term_vars[key] = short_term
-            self.checkbox(table, "", short_term).grid(row=row, column=2, padx=10, pady=3)
+            select = ttk.Combobox(table, style="Tag.TCombobox", state="readonly", width=10,
+                                  values=self.config["tags"])
+            select.set(self.config["signal_tags"].get(key, DEFAULT_TAG))
+            select.grid(row=row, column=2, sticky="w", padx=10, pady=3)
+            select.bind("<<ComboboxSelected>>", lambda _: self.apply_choices())
+            self.signal_tag_selects[key] = select
             fields = []
             for column, value in ((1, self.config["signal_aliases"].get(key, "—")), (3, period), (4, source)):
                 field = ttk.Label(table, text=value)
@@ -859,11 +910,12 @@ class App:
             child.bind("<MouseWheel>", self.scroll_signal_rows)
         self.sync_select_all(self.signal_all_var, self.signal_vars)
 
-    def update_imported_signals(self, entries, imports, enabled):
+    def update_imported_signals(self, entries, imports, enabled, *, assigned_tags=None):
         previous = self.config
         labels = set(SIGNALS).union(*(item.labels for item in imports))
-        short_term = [key for key in previous["short_term_signals"] if key in labels]
-        if not self.save_updates(imported_formulas=entries, signals=enabled, short_term_signals=short_term):
+        signal_tags = {key: tag for key, tag in previous["signal_tags"].items() if key in labels}
+        signal_tags.update(assigned_tags or {})
+        if not self.save_updates(imported_formulas=entries, signals=enabled, signal_tags=signal_tags):
             return False
         self.imports = imports
         self.signals_changed(previous)
@@ -879,18 +931,22 @@ class App:
         index = next((i for i, entry in enumerate(entries) if entry.get("preset") == "board"), len(entries))
         existing = imports[index].labels if index < len(imports) else {}
         missing = [key for key in BOARD_SIGNALS if key not in existing]
-        if not missing:
-            self.status_var.set("抓板信号已全部导入。")
+        assigned_tags = dict.fromkeys(BOARD_SIGNALS, BOARD_TAG)
+        if not missing and all(self.config["signal_tags"].get(key) == BOARD_TAG for key in assigned_tags):
+            self.status_var.set(f"抓板信号已全部导入，标签为「{BOARD_TAG}」。")
             return
-        try:
-            formula = ImportedBoardFormula()
-        except (OSError, ValueError) as error:
-            messagebox.showerror("导入失败", str(error), parent=self.root)
-            return
-        entries[index:index+1] = [{"preset": "board"}]
-        imports[index:index+1] = [formula]
-        if self.update_imported_signals(entries, tuple(imports), [*self.config["signals"], *missing]):
-            self.status_var.set(f"已导入并启用 {len(missing)} 项抓板信号。")
+        if missing:
+            try:
+                formula = ImportedBoardFormula()
+            except (OSError, ValueError) as error:
+                messagebox.showerror("导入失败", str(error), parent=self.root)
+                return
+            entries[index:index+1] = [{"preset": "board"}]
+            imports[index:index+1] = [formula]
+        enabled = [*self.config["signals"], *missing]
+        if self.update_imported_signals(entries, tuple(imports), enabled, assigned_tags=assigned_tags):
+            message = f"已导入并启用 {len(missing)} 项抓板信号。" if missing else ""
+            self.status_var.set(f"{message}抓板信号的标签已设为「{BOARD_TAG}」。")
 
     def import_signal_file(self, period):
         selected = filedialog.askopenfilename(parent=self.root, title="导入通达信公式",
@@ -938,7 +994,8 @@ class App:
 
     def signal_choices(self):
         return {"signals": [key for key, var in self.signal_vars.items() if var.get()],
-                "short_term_signals": [key for key, var in self.short_term_vars.items() if var.get()],
+                "signal_tags": {key: select.get() for key, select in self.signal_tag_selects.items()
+                                if select.get() != DEFAULT_TAG},
                 "sound": self.sound_var.get(), "native": self.native_var.get(), "speech": self.speech_var.get()}
 
     def apply_choices(self):
@@ -946,21 +1003,22 @@ class App:
         previous = self.config
         if self.save_updates(**self.signal_choices()):
             self.signals_changed(previous)
-            self.status_var.set("信号及提醒方式的勾选设置已保存并生效。")
+            self.status_var.set("信号和提醒设置已保存。")
         else:
             for key, var in self.signal_vars.items():
                 var.set(key in previous["signals"])
-                self.short_term_vars[key].set(key in previous["short_term_signals"])
+            self.restore_signal_tags()
             self.sync_select_all(self.signal_all_var, self.signal_vars)
             for key, var in (("sound", self.sound_var), ("native", self.native_var), ("speech", self.speech_var)):
                 var.set(self.config[key])
 
     def signals_changed(self, previous):
         enabled = set(self.config["signals"])
-        reclassified = set(self.config["short_term_signals"]) ^ set(previous["short_term_signals"])
-        changed = enabled.symmetric_difference(previous["signals"]) | (enabled & reclassified)
+        tags, old_tags = self.config["signal_tags"], previous["signal_tags"]
+        reclassified = {key for key in enabled if tags.get(key, DEFAULT_TAG) != old_tags.get(key, DEFAULT_TAG)}
+        changed = enabled.symmetric_difference(previous["signals"]) | reclassified
         if not changed:
-            return
+            return False
         self.generation += 1
         for key in changed:
             if key in enabled:
@@ -971,6 +1029,7 @@ class App:
         self.poll_cancel.set()
         if self.running:
             self.poll()
+        return True
 
     def apply_startup_setting(self):
         enabled = self.startup_var.get()
@@ -1050,12 +1109,12 @@ class App:
         for index, stock in enumerate(self.config["stocks"]):
             code = stock["code"]
             enabled = stock.get("enabled", True)
-            short_term = "✓" if stock.get("short_term") else ""
+            tag = stock.get("tag", DEFAULT_TAG)
             daily = self.daily_status.get(code, "等待日线刷新") if enabled else "该股票已暂停"
             if code in rows and changed_only:
                 old = previous[code]
-                if stock.get("short_term", False) != old.get("short_term", False):
-                    self.stocks.set(code, "short_term", short_term)
+                if tag != old.get("tag", DEFAULT_TAG):
+                    self.stocks.set(code, "tag", tag)
                     self.stocks.set(code, "daily", daily)
                 if stock["name"] != old["name"]:
                     cached = self.snapshots.get(code)
@@ -1065,7 +1124,7 @@ class App:
                     self.stocks.set(code, "status", "等待刷新" if enabled else "该股票已暂停")
                     self.stocks.set(code, "daily", daily)
                 continue
-            values = (short_term, code, stock["name"] or "等待行情识别", "", "启用" if enabled else "暂停",
+            values = (tag, code, stock["name"] or "等待行情识别", "", "启用" if enabled else "暂停",
                       "—", "—", "—", "—", "—", "—", "等待刷新" if enabled else "该股票已暂停", daily)
             if code in rows:
                 self.stocks.item(code, values=values)
@@ -1090,14 +1149,30 @@ class App:
         self.config = settings
         return True
 
+    def change_stock_tag(self, code, tag):
+        if tag not in self.config["tags"] or code not in self.stock_by_code:
+            return False
+        if self.stock_by_code[code].get("tag", DEFAULT_TAG) == tag:
+            return True
+        return self.save_watchlist([{**stock, "tag": tag} if stock["code"] == code else stock
+                                    for stock in self.config["stocks"]])
+
     def save_watchlist(self, stocks, **updates):
-        previous = {s["code"] for s in self.config["stocks"] if s.get("enabled", True)}
+        previous = self.config["stocks"]
         if not self.save_updates(stocks=stocks, **updates):
             return False
+        refresh = self.watchlist_changed(previous)
+        if self.running and refresh:
+            self.poll(only=refresh)
+        return True
+
+    def watchlist_changed(self, previous_stocks):
+        previous = {s["code"] for s in previous_stocks if s.get("enabled", True)}
+        stocks = self.config["stocks"]
         enabled = {s["code"] for s in stocks if s.get("enabled", True)}
         changed = previous ^ enabled
         reclassified = {s["code"] for s in stocks if s["code"] in previous and s["code"] in enabled
-                        and s.get("short_term", False) != self.stock_by_code[s["code"]].get("short_term", False)}
+                        and s.get("tag", DEFAULT_TAG) != self.stock_by_code[s["code"]].get("tag", DEFAULT_TAG)}
         changed |= reclassified
         if changed:
             self.generation += 1
@@ -1119,10 +1194,7 @@ class App:
             for code in cache.keys() - present:
                 del cache[code]
         self.refresh_stocks(changed_only=True)
-        refresh = changed & enabled
-        if self.running and refresh:
-            self.poll(only=refresh)
-        return True
+        return changed & enabled
 
     def search_context(self):
         return "public", ""
@@ -1415,7 +1487,7 @@ class App:
         for stock in self.config["stocks"]:
             code = stock["code"]
             if stock.get("enabled", True) and (only is None or code in only):
-                groups.setdefault(stock.get("short_term", False), []).append(code)
+                groups.setdefault(stock.get("tag", DEFAULT_TAG), []).append(code)
         if not groups:
             if only is not None:
                 return
@@ -1427,10 +1499,12 @@ class App:
             self.timer = self.root.after(self.config["interval"] * 1000, self.poll)
         if self.poll_cancel.is_set():
             self.poll_cancel = threading.Event()
-        enabled = frozenset(self.config["signals"])
-        short_term = frozenset(self.config["short_term_signals"])
-        for is_short_term, codes in groups.items():
-            self.poll_group(codes, manual, enabled & short_term if is_short_term else enabled - short_term)
+        enabled_by_tag = {}
+        signal_tags = self.config["signal_tags"]
+        for key in self.config["signals"]:
+            enabled_by_tag.setdefault(signal_tags.get(key, DEFAULT_TAG), set()).add(key)
+        for tag, codes in groups.items():
+            self.poll_group(codes, manual, frozenset(enabled_by_tag.get(tag, ())))
 
     def poll_group(self, codes, manual, enabled):
         generation, formula, tolerance = self.generation, self.formula, self.config["tolerance"]
@@ -1442,7 +1516,7 @@ class App:
         check_daily = imported_daily or bool(enabled & DAILY_SIGNALS.keys())
         if not check_daily:
             for code in codes:
-                self.set_daily_status(code, "日线提醒未勾选")
+                self.set_daily_status(code, "无适用的日线提醒")
         allow_alerts = self.running
         messages = self.messages
         cooldown = self.config["cooldown"]
@@ -1650,7 +1724,7 @@ class App:
         code, signal = event["code"], event["signal"]
         stock = self.stock_by_code.get(code)
         return (self.running and stock and stock.get("enabled", True) and signal in self.config["signals"]
-                and stock.get("short_term", False) == (signal in self.config["short_term_signals"])
+                and stock.get("tag", DEFAULT_TAG) == self.config["signal_tags"].get(signal, DEFAULT_TAG)
                 and generation >= max(self.session_since, self.stock_since.get(code, 0), self.signal_since.get(signal, 0)))
 
     def store_alerts(self, events):
@@ -1726,7 +1800,7 @@ class App:
             status = "休市 / 行情延迟 · 不弹窗"
         if not stock.get("enabled", True):
             status = "该股票已暂停"
-        values = ("✓" if stock.get("short_term") else "", code, stock["name"] or snapshot.name, "",
+        values = (stock.get("tag", DEFAULT_TAG), code, stock["name"] or snapshot.name, "",
                   "启用" if stock.get("enabled", True) else "暂停",
                   f"{snapshot.current:.3f}", f"{snapshot.opening:.3f}" if math.isfinite(snapshot.opening) else "—",
                   f"{snapshot.change_percent:+.2f}%" if math.isfinite(snapshot.change_percent) else "—",
