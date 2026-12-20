@@ -11,7 +11,6 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.IBinder;
-import android.speech.tts.TextToSpeech;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -22,12 +21,12 @@ public final class WatchService extends Service implements WatchModel.Observer {
     private static final String MONITOR = "monitor", ALERT_SOUND = "signals", ALERT_SILENT = "signals_silent";
     private static final String STOP = "stop_watch";
     private WatchModel model;
-    private TextToSpeech speech;
-    private boolean speechReady;
+    private AlertSpeech speech;
 
     @Override public void onCreate() {
         super.onCreate();
         model = WatchModel.get(this);
+        speech = new AlertSpeech(this, message -> {});
         model.observers.add(this);
         channels(this);
     }
@@ -100,29 +99,17 @@ public final class WatchService extends Service implements WatchModel.Observer {
     }
 
     @Override public void changed(JSONArray alerts) {
+        boolean speak = model.config.optBoolean("speech");
+        if (!speak) speech.close();
         if (alerts.length() == 0) return;
         send(this, model.config, alerts);
-        if (model.config.optBoolean("speech")) {
-            JSONObject first = alerts.optJSONObject(0);
-            String phrase = first.optString("name") + "，" + first.optString("label");
-            if (speechReady) speak(phrase);
-            else if (speech == null) speech = new TextToSpeech(this, status -> {
-                if (status == TextToSpeech.SUCCESS && speech != null) {
-                    speechReady = speech.setLanguage(Locale.SIMPLIFIED_CHINESE) >= TextToSpeech.LANG_AVAILABLE;
-                    if (speechReady && model.running) speak(phrase);
-                }
-            });
-        }
-    }
-
-    private void speak(String phrase) {
-        speech.speak(phrase, TextToSpeech.QUEUE_FLUSH, null, "stock-alert");
+        if (speak) speech.speak(alerts);
     }
 
     @Override public void onDestroy() {
         model.observers.remove(this);
         model.stop();
-        if (speech != null) speech.shutdown();
+        speech.close();
         stopForeground(STOP_FOREGROUND_REMOVE);
         super.onDestroy();
     }

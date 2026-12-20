@@ -64,6 +64,7 @@ public final class MainActivity extends Activity implements WatchModel.Observer 
     private static final String[] PAGES = {"自选", "信号", "记录", "设置"};
     private final Handler ui = new Handler(Looper.getMainLooper());
     private WatchModel model;
+    private AlertSpeech previewSpeech;
     private LinearLayout body, navigation;
     private TextView subtitle, banner, startButton, refreshButton;
     private RowAdapter listAdapter;
@@ -76,6 +77,7 @@ public final class MainActivity extends Activity implements WatchModel.Observer 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         model = WatchModel.get(this);
+        previewSpeech = new AlertSpeech(this, this::toast);
         if (state != null) page = state.getInt("page");
         LinearLayout root = column();
         root.setBackgroundColor(BG);
@@ -110,6 +112,11 @@ public final class MainActivity extends Activity implements WatchModel.Observer 
     @Override protected void onStop() {
         model.observers.remove(this);
         super.onStop();
+    }
+
+    @Override protected void onDestroy() {
+        previewSpeech.close();
+        super.onDestroy();
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -245,6 +252,7 @@ public final class MainActivity extends Activity implements WatchModel.Observer 
             JSONArray sample = new JSONArray().put(object("name", "示例股票", "label", "测试提醒",
                     "change_percent", 1.23, "detail", "应用内与系统通知测试"));
             showBanner(sample);
+            if (model.config.optBoolean("speech")) previewSpeech.speak(sample);
             WatchService.send(this, model.config, sample);
         }));
         content.addView(alerts, cardBounds());
@@ -704,6 +712,7 @@ public final class MainActivity extends Activity implements WatchModel.Observer 
         control.setOnCheckedChangeListener((button, checked) -> {
             set(model.config, key, checked);
             model.save();
+            if (!checked && key.equals("speech")) previewSpeech.close();
             if (checked && key.equals("notifications") && canAskNotifications())
                 requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATIONS);
         });
