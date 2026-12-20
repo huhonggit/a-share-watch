@@ -45,7 +45,7 @@ from daily import DAILY_SIGNALS, GOLDEN_AMOUNT_SIGNALS, GOLDEN_EXTRA_SIGNALS, RE
 from market_process import MarketClient
 from history_store import AlertHistoryWriter, HistoryStore
 from windows_shell import TaskbarIdentity, WindowResizeRedraw, WindowsTray, fit_initial_window, normalize_window_size, show_alert_window
-from windows_shell import set_startup_enabled, startup_enabled
+from windows_shell import display_monitors, set_startup_enabled, startup_enabled
 
 DEFAULT_TAG = "普通"
 BOARD_TAG = "抓板"
@@ -66,6 +66,7 @@ DEFAULTS = {
     "sound": True, "native": True, "speech": False,
     "speech_volume": 100, "speech_speed": "1",
     "popup_position": "右下角",
+    "popup_monitor": "",
     "stock_rows": 12,
     "stock_column_widths": {},
     "window_size": None,
@@ -165,6 +166,8 @@ def popup_y(x, width, height, top, bottom, occupied):
     gap = 42
     y = bottom - height - 18
     for ox, oy, ow, oh in sorted(occupied, key=lambda rect: rect[1], reverse=True):
+        if oy >= bottom or oy + oh <= top:
+            continue
         if x < ox + ow and ox < x + width and y < oy + oh + gap and oy < y + height + gap:
             y = oy - height - gap
     return y if y >= top else None
@@ -185,6 +188,8 @@ class App:
             if not isinstance(config, dict):
                 raise ValueError("配置应为 JSON 对象")
             self.config.update(config)
+            if not isinstance(self.config["popup_monitor"], str):
+                self.config["popup_monitor"] = DEFAULTS["popup_monitor"]
             # 老版本未配置钱袋子，升级时仅补上新信号，保留原股票与其他勾选状态。
             if config.get("settings_version", 1) < 2:
                 if isinstance(self.config["signals"], list) and "moneybag" not in self.config["signals"]:
@@ -523,21 +528,40 @@ class App:
             widget.bind("<<ComboboxSelected>>", self.apply_speech_settings)
         controls = ttk.Frame(settings)
         controls.pack(fill="x", pady=(10, 5))
+        timing = ttk.Frame(controls)
+        timing.grid(row=0, column=0, sticky="w")
+        placement = ttk.Frame(controls)
+        placement.grid(row=0, column=1, sticky="w")
         self.setting_vars = {}
         for field, label, width in (("interval", "轮询秒", 5), ("cooldown", "同类提醒间隔秒", 6),
                                     ("tolerance", "接近价位阈值 %", 5), ("duration", "弹窗秒", 5)):
-            ttk.Label(controls, text=label).pack(side="left", padx=(0, 5))
+            ttk.Label(timing, text=label).pack(side="left", padx=(0, 5))
             var = tk.StringVar(value=str(self.config[field]))
             self.setting_vars[field] = var
-            widget = (ttk.Spinbox(controls, textvariable=var, width=width, from_=1, to=3600)
-                      if field == "interval" else ttk.Entry(controls, textvariable=var, width=width))
+            widget = (ttk.Spinbox(timing, textvariable=var, width=width, from_=1, to=3600)
+                      if field == "interval" else ttk.Entry(timing, textvariable=var, width=width))
             widget.pack(side="left", padx=(0, 14))
-        ttk.Label(controls, text="弹窗位置").pack(side="left", padx=(0, 5))
+        ttk.Label(placement, text="弹窗位置").pack(side="left", padx=(0, 5))
         self.popup_position_var = tk.StringVar(value=self.config["popup_position"])
-        position = ttk.Combobox(controls, textvariable=self.popup_position_var, width=7,
+        position = ttk.Combobox(placement, textvariable=self.popup_position_var, width=7,
                                 state="readonly", values=("右下角", "左下角"))
-        position.pack(side="left")
+        position.pack(side="left", padx=(0, 14))
         position.bind("<<ComboboxSelected>>", self.apply_popup_position)
+        ttk.Label(placement, text="弹窗显示器").pack(side="left", padx=(0, 5))
+        self.popup_monitor_select = ttk.Combobox(placement, width=10, state="readonly",
+                                                 postcommand=self.refresh_popup_monitors)
+        self.popup_monitor_select.pack(side="left")
+        self.popup_monitor_select.bind("<<ComboboxSelected>>", self.apply_popup_monitor)
+        self.refresh_popup_monitors()
+
+        def align_popup_controls(event):
+            inline = event.width >= timing.winfo_reqwidth() + placement.winfo_reqwidth()
+            row = 0 if inline else 1
+            if placement.grid_info()["row"] != row:
+                placement.grid_configure(row=row, column=1 if inline else 0, columnspan=1 if inline else 2,
+                                         pady=0 if inline else (6, 0))
+
+        controls.bind("<Configure>", align_popup_controls)
         self.startup_var = tk.BooleanVar(value=False)
         if os.name == "nt":
             try:
@@ -1027,6 +1051,24 @@ class App:
         self.config["popup_position"] = self.popup_position_var.get()
         if self.persist():
             self.status_var.set("弹窗位置已保存并生效。")
+
+    def refresh_popup_monitors(self):
+        selected = self.config["popup_monitor"]
+        choices = {"主显示器": ""}
+        for monitor in sorted(display_monitors(), key=lambda item: item.device):
+            if not monitor.primary or monitor.device == selected:
+                choices[monitor.label] = monitor.device
+        self.popup_monitor_choices = choices
+        self.popup_monitor_select.configure(values=tuple(choices))
+        label = next((label for label, device in choices.items() if device == selected), "主显示器")
+        self.popup_monitor_select.set(label)
+
+    def apply_popup_monitor(self, _event):
+        label = self.popup_monitor_select.get()
+        if self.save_updates(popup_monitor=self.popup_monitor_choices[label]):
+            self.status_var.set(f"弹窗显示器已设为{label}。")
+        else:
+            self.refresh_popup_monitors()
 
     @staticmethod
     def sync_select_all(variable, choices):
@@ -2073,14 +2115,15 @@ class App:
         if summary:
             content.insert("end", summary)
         content.configure(state="disabled")
-        # 工作区排除任务栏；多显示器使用主显示器工作区。
+        # 每次弹窗都取当前工作区，拔掉选定的显示器后回到主显示器。
         left, top = 0, 0
         right, bottom = self.root.winfo_screenwidth(), self.root.winfo_screenheight() - 46
-        if os.name == "nt":
-            from ctypes import wintypes
-            rect = wintypes.RECT()
-            if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
-                left, top, right, bottom = rect.left, rect.top, rect.right, rect.bottom
+        monitors = display_monitors()
+        monitor = next((item for item in monitors if item.device == self.config["popup_monitor"]), None)
+        if monitor is None:
+            monitor = next((item for item in monitors if item.primary), None)
+        if monitor is not None:
+            left, top, right, bottom = monitor.work_area
         width, height = min(width, right - left - 36), min(height, bottom - top - 36)
         x = left + 18 if self.config["popup_position"] == "左下角" else right - width - 18
         # 根据仍在显示的窗口找空位。底部空出来后，新弹窗直接使用底部。

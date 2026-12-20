@@ -7,6 +7,7 @@ import queue
 import subprocess
 import sys
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 from app_paths import resource_path
@@ -135,6 +136,51 @@ def normalize_window_size(value):
             or any(type(value.get(key)) is not int or not 1 <= value[key] <= 100000 for key in ("width", "height"))):
         return None
     return {"width": value["width"], "height": value["height"], "maximized": value.get("maximized") is True}
+
+
+@dataclass(frozen=True)
+class DisplayMonitor:
+    device: str
+    work_area: tuple[int, int, int, int]
+    primary: bool
+
+    @property
+    def label(self):
+        name = self.device.rsplit("\\", 1)[-1]
+        number = name.removeprefix("DISPLAY")
+        return f"显示器 {number}" if number.isdecimal() else name
+
+
+def display_monitors():
+    """读取当前可用的显示器及排除任务栏后的桌面坐标。"""
+    if os.name != "nt":
+        return []
+
+    from ctypes import wintypes as w
+
+    class MONITORINFOEXW(ctypes.Structure):
+        _fields_ = [("size", w.DWORD), ("monitor", w.RECT), ("work_area", w.RECT),
+                    ("flags", w.DWORD), ("device", w.WCHAR * 32)]
+
+    callback_type = ctypes.WINFUNCTYPE(w.BOOL, w.HANDLE, w.HDC, ctypes.POINTER(w.RECT), w.LPARAM)
+    user = ctypes.WinDLL("user32")
+    user.EnumDisplayMonitors.argtypes = [w.HDC, ctypes.POINTER(w.RECT), callback_type, w.LPARAM]
+    user.EnumDisplayMonitors.restype = w.BOOL
+    user.GetMonitorInfoW.argtypes = [w.HANDLE, ctypes.POINTER(MONITORINFOEXW)]
+    user.GetMonitorInfoW.restype = w.BOOL
+    monitors = []
+
+    @callback_type
+    def collect(handle, _dc, _rect, _data):
+        info = MONITORINFOEXW(size=ctypes.sizeof(MONITORINFOEXW))
+        if user.GetMonitorInfoW(handle, ctypes.byref(info)):
+            area = info.work_area
+            if info.device and area.right > area.left and area.bottom > area.top:
+                monitors.append(DisplayMonitor(info.device, (area.left, area.top, area.right, area.bottom),
+                                               bool(info.flags & 1)))
+        return True
+
+    return monitors if user.EnumDisplayMonitors(None, None, collect, 0) else []
 
 
 def fit_initial_window(root, saved_size=None):

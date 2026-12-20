@@ -11,3 +11,6 @@ class PopupPlacementTests(unittest.TestCase):
 
     def test_reports_full_column_without_overlapping(self):
         self.assertIsNone(popup_y(500, 500, 350, 0, 880, [(500, 220, 500, 650)]))
+
+    def test_popup_on_adjacent_lower_monitor_does_not_shift_upper_popup(self):
+        self.assertEqual(popup_y(500, 500, 200, -900, 0, [(500, 0, 500, 300)]), -218)
