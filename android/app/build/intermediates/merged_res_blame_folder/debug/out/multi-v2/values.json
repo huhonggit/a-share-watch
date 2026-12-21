@@ -1,0 +1,28 @@
+{
+    "logs": [
+        {
+            "outputFile": "com.asharewatch.mobile.app-mergeDebugResources-3:/values/values.xml",
+            "map": [
+                {
+                    "source": "D:\\a-share-watch\\android\\app\\src\\main\\res\\values\\styles.xml",
+                    "from": {
+                        "startLines": "9,1",
+                        "startColumns": "4,4",
+                        "startOffsets": "471,16",
+                        "endLines": "9,8",
+                        "endColumns": "52,12",
+                        "endOffsets": "519,466"
+                    },
+                    "to": {
+                        "startLines": "2,3",
+                        "startColumns": "4,4",
+                        "startOffsets": "55,107",
+                        "endLines": "2,10",
+                        "endColumns": "51,12",
+                        "endOffsets": "102,557"
+                    }
+                }
+            ]
+        }
+    ]
+}

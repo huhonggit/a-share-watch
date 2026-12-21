@@ -163,6 +163,8 @@ def smoke():
             assert not any(e["signal"] == "board_ignition" for e in delivered)
             assert any(e["code"] == added and e["signal"] == "moneybag" for e in delivered)
 
+            app.tabs.set("设置")
+            root.update()
             editor = app.tag_editor
             editor.add_button.invoke()
             editor.entry.insert(0, " 短线 ")
@@ -181,6 +183,8 @@ def smoke():
             next(child for child in editor.chips[long_tag].winfo_children() if isinstance(child, ttk.Button)).invoke()
             root.update()
 
+            app.tabs.set("盯盘设置")
+            pump(root, lambda: app.stocks.winfo_ismapped() and added in app.stocks.tag_selects)
             # A queued alert is invalidated when the stock moves to another tag.
             root.grab_set()
             app.pending_popup_events.append(dict(delayed[0], detail="before-switch"))

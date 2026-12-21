@@ -67,7 +67,7 @@ def smoke():
                 assert any(name.startswith("daily-quote") for name in thread_names)
                 assert all(not name.startswith("MainThread") for name in thread_names)
                 # 慢分时请求仍在运行时，其他股票继续轮询。
-                app.tabs.select(app.records_tab)
+                app.tabs.set("日志")
                 root.update()
                 pump(root, lambda: len(starts) >= 5, seconds=4)
                 assert sum(code == "sh600000" for code, _ in starts) == 1

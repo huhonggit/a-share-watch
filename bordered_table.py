@@ -2,7 +2,7 @@
 import tkinter as tk
 from tkinter import ttk
 
-from ui_theme import BORDER
+from ui_theme import colors
 
 
 class BorderedTreeview(ttk.Treeview):
@@ -121,7 +121,7 @@ class BorderedTreeview(ttk.Treeview):
             if index < len(previous) and box == previous[index]:
                 continue
             if index == len(self._grid_lines):
-                line = tk.Frame(self, background=BORDER, borderwidth=0, takefocus=False)
+                line = tk.Frame(self, background=colors.BORDER, borderwidth=0, takefocus=False)
                 for sequence in ("<ButtonPress-1>", "<ButtonRelease-1>", "<B1-Motion>", "<MouseWheel>", "<Button-3>"):
                     line.bind(sequence, lambda event, seq=sequence: self._relay_border(event, seq))
                 self._grid_lines.append(line)

@@ -4,7 +4,7 @@ import tkinter as tk
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from ui_theme import ElementCheckbutton, PRIMARY, REGULAR, DISABLED, apply_theme
+from ui_theme import colors, ElementCheckbutton, apply_theme
 
 
 def smoke():
@@ -18,7 +18,7 @@ def smoke():
     check.pack(padx=20, pady=20)
     try:
         root.update()
-        assert check.cget("fg") == REGULAR
+        assert check.cget("fg") == colors.REGULAR
         check.event_generate("<Enter>")
         root.update()
         hover = str(check.cget("image"))
@@ -32,7 +32,7 @@ def smoke():
         check.event_generate("<ButtonPress-1>", x=x, y=y)
         check.event_generate("<ButtonRelease-1>", x=x, y=y)
         root.update()
-        assert value.get() == 1 and calls == [1] and check.cget("fg") == PRIMARY, (value.get(), calls, check.cget("fg"), check.cget("state"))
+        assert value.get() == 1 and calls == [1] and check.cget("fg") == colors.TEXT, (value.get(), calls, check.cget("fg"), check.cget("state"))
 
         check.focus_force()
         root.update()
@@ -43,21 +43,21 @@ def smoke():
 
         value.set(-1)
         root.update()
-        assert check.cget("fg") == PRIMARY
+        assert check.cget("fg") == colors.TEXT
         assert str(check.cget("tristateimage")) != str(check.cget("selectimage"))
         check.invoke()
         assert value.get() == 1 and calls == [1, 0, 1], "半选后点击应变为全选"
 
         check.configure(state="disabled")
         root.update()
-        assert check.cget("fg") == DISABLED
+        assert check.cget("fg") == colors.DISABLED
         check.invoke()
         check.event_generate("<KeyPress-space>")
         check.event_generate("<KeyRelease-space>")
         root.update()
         assert value.get() == 1 and calls == [1, 0, 1]
         check.configure(state="normal")
-        assert check.cget("fg") == PRIMARY
+        assert check.cget("fg") == colors.TEXT
 
         assert value.trace_info()
         check.destroy()

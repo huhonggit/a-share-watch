@@ -6,6 +6,8 @@ import threading
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
+
+from ctk_kit import CTkButton, tokens
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -13,7 +15,7 @@ from app import App, DEFAULTS
 from engine import atomic_json
 from smoke_sources import pump
 from test_engine import sample
-from ui_theme import BORDER, DANGER
+from ui_theme import colors
 
 
 def smoke():
@@ -30,18 +32,18 @@ def smoke():
         try:
             root.update()
             style = ttk.Style(root)
-            assert style.lookup("Treeview", "bordercolor") == BORDER
-            assert style.lookup("Danger.TButton", "background") == DANGER
+            assert style.lookup("Treeview", "bordercolor") == colors.BORDER
+            assert style.lookup("Danger.TButton", "foreground") == colors.DANGER
             for index in range(70):
                 app.log("提醒", "sh600000", "吸筹", f"测试信号 {index}", "测试股票")
             pump(root, lambda: not app.pending_history)
-            for tab, table in ((app.watch_tab, app.stocks), (app.records_tab, app.history)):
-                app.tabs.select(tab)
+            for tab, table in (("盯盘设置", app.stocks), ("日志", app.history)):
+                app.tabs.set(tab)
                 root.update()
                 lines = [line for line in table._grid_lines if line.winfo_ismapped()]
                 assert any(line.winfo_width() == 1 for line in lines), "缺少列边框"
                 assert any(line.winfo_height() == 1 for line in lines), "缺少行边框"
-                assert all(line.cget("bg") == BORDER for line in lines)
+                assert all(line.cget("bg") == colors.BORDER for line in lines)
                 old = table.yview()
                 line = lines[0]
                 line.event_generate("<MouseWheel>", x=1, y=0, delta=-120)
@@ -59,13 +61,13 @@ def smoke():
                 line.event_generate("<ButtonRelease-1>", x=0, y=12, time=stamp + 20)
             root.update()
             assert double_clicks and app.history.selection(), "边框不应拦截选中或双击记录"
-            app.tabs.select(app.watch_tab)
+            app.tabs.set("盯盘设置")
             app.config["stocks"] = stocks[:1]
             app.refresh_stocks()
             root.update()
             button = app.start_button
-            assert button.cget("text") == "开始盯盘" and button.cget("style") == "Accent.TButton"
-            assert sum(isinstance(widget, ttk.Button) and widget.cget("text") in ("开始盯盘", "停止盯盘", "停止")
+            assert button.cget("text") == "开始盯盘" and button.cget("fg_color") == tokens.COLOR_ACCENT
+            assert sum(isinstance(widget, CTkButton) and widget.cget("text") in ("开始盯盘", "停止盯盘", "停止")
                        for widget in button.master.winfo_children()) == 1
 
             def provider(_):
@@ -76,11 +78,11 @@ def smoke():
             with patch.object(app.market, "minute", side_effect=provider):
                 button.invoke()
                 pump(root, entered.is_set)
-                assert app.running and app.busy and button.instate(["!disabled"])
+                assert app.running and app.busy and button.cget("state") == "normal"
                 assert button.cget("text") == "停止盯盘" and button.cget("style") == "Danger.TButton"
                 button.invoke()
                 assert not app.running and app.poll_cancel.is_set() and app.timer is None
-                assert button.cget("text") == "开始盯盘" and button.cget("style") == "Accent.TButton"
+                assert button.cget("text") == "开始盯盘" and button.cget("fg_color") == tokens.COLOR_ACCENT
                 release.set()
                 pump(root, lambda: not app.busy)
                 assert not app.snapshots and not app.popups, "停止后不能接收旧请求的行情或提醒"
@@ -92,7 +94,7 @@ def smoke():
 
             app.config["stocks"][0]["enabled"] = False
             button.invoke()
-            assert not app.running and button.cget("style") == "Accent.TButton"
+            assert not app.running and button.cget("fg_color") == tokens.COLOR_ACCENT
             app.setting_vars["interval"].set("0")
             with patch("app.messagebox.showerror") as error:
                 button.invoke()

@@ -4,6 +4,7 @@ import tkinter as tk
 from tkinter import ttk
 from sparkline import geometry, join_strokes, make_series, valid_price
 from bordered_table import BorderedTreeview
+from ui_theme import colors, TagCombobox
 
 STOCK_ROW_HEIGHT = 50
 
@@ -12,7 +13,7 @@ def quote_color(current, previous):
     if not all(isinstance(value, (int, float)) and not isinstance(value, bool)
                and math.isfinite(value) and value > 0 for value in (current, previous)):
         return None
-    return "#d93025" if current > previous else "#008542"
+    return colors.DANGER if current > previous else colors.SUCCESS
 
 
 class StockTable(BorderedTreeview):
@@ -109,16 +110,31 @@ class StockTable(BorderedTreeview):
         for select in (*self.tag_selects.values(), *self._overlay_pool["tag"]):
             select.configure(values=tags)
 
+    def refresh_palette(self, old_quote_colors):
+        updated = dict(zip(old_quote_colors, (colors.DANGER, colors.SUCCESS)))
+        self.quote_colors = {key: updated.get(value, value) for key, value in self.quote_colors.items()}
+        self._sparkline_cache.clear()
+        self.repaint_codes()
+
+    def close_tag_dropdowns(self):
+        for select in self.tag_selects.values():
+            select.close_dropdown()
+
     @staticmethod
     def _hide_overlay(widget):
         if getattr(widget, "_cell_bounds", None) is not None:
+            if isinstance(widget, TagCombobox):
+                widget.close_dropdown()
             widget.place_forget()
             widget._cell_bounds = None
 
     @staticmethod
     def _place_overlay(widget, x, y, width, height):
         bounds = (x, y, width, height)
-        if getattr(widget, "_cell_bounds", None) != bounds:
+        previous = getattr(widget, "_cell_bounds", None)
+        if previous != bounds:
+            if previous is not None and isinstance(widget, TagCombobox):
+                widget.close_dropdown()
             widget.place(x=x, y=y, width=width, height=height)
             widget._cell_bounds = bounds
 
@@ -140,6 +156,8 @@ class StockTable(BorderedTreeview):
         pool = self._overlay_pool[kind]
         limit = len(self._visible_rows) * (2 if kind == "quote" else 1)
         if len(pool) >= limit or (kind == "tag" and (widget.instate(("focus",)) or widget.instate(("pressed",)))):
+            if kind == "tag":
+                widget.close_dropdown()
             widget.destroy()
             return
         self._hide_overlay(widget)
@@ -168,15 +186,15 @@ class StockTable(BorderedTreeview):
             return
         selected = set(self.selection())
         style = self._cell_style
-        backgrounds = tuple(style.lookup("Treeview", "background", state) or "white"
+        backgrounds = tuple(style.lookup("Treeview", "background", state) or colors.SURFACE
                             for state in ((), ("selected",)))
-        selected_code = style.lookup("Treeview", "foreground", ("selected",)) or "#ffffff"
+        selected_code = style.lookup("Treeview", "foreground", ("selected",)) or colors.TEXT
         has_sparkline = "sparkline" in self["columns"]
         size = (width, height)
         for row in rows:
             self._paint_tag(row, size)
             background = backgrounds[row in selected]
-            code_color = selected_code if row in selected else "#000000"
+            code_color = selected_code if row in selected else colors.ACTIVE
             self._paint_cell(row, "code", code_color, background, size)
             quote = self.quote_colors.get(row)
             for column in ("price", "change"):
@@ -197,7 +215,7 @@ class StockTable(BorderedTreeview):
             if pool:
                 select = pool.pop()
             else:
-                select = ttk.Combobox(self, style="Tag.TCombobox", state="readonly", values=self.tag_options)
+                select = TagCombobox(self, values=self.tag_options)
                 select.bind("<<ComboboxSelected>>", self._tag_changed)
                 select.bind("<MouseWheel>", lambda event: self._relay(event, "<MouseWheel>"))
             select.stock_row = row
@@ -253,13 +271,13 @@ class StockTable(BorderedTreeview):
             if row not in self._sparkline_series:
                 self._sparkline_series[row] = make_series(closes, minutes)
             series = self._sparkline_series[row]
-        baseline, strokes = geometry(series, previous, width, height)
+        baseline, strokes = geometry(series, previous, width, height, colors=(colors.DANGER, colors.SUCCESS, colors.ACTIVE))
         if not strokes:
-            canvas.create_text(width / 2, height / 2, text="等待分时", fill="#909399",
+            canvas.create_text(width / 2, height / 2, text="等待分时", fill=colors.MUTED,
                                font=("Microsoft YaHei UI", 9), tags="placeholder")
             return
         if baseline is not None:
-            canvas.create_line(6, baseline, width - 6, baseline, fill="#9aa5b1", dash=(3, 3), tags="previous")
+            canvas.create_line(6, baseline, width - 6, baseline, fill=colors.MUTED, dash=(3, 3), tags="previous")
         for coordinates, color in join_strokes(strokes):
             if len(coordinates) == 2:
                 px, py = coordinates
@@ -283,7 +301,7 @@ class StockTable(BorderedTreeview):
                 label = pool.pop()
             else:
                 label = tk.Label(self, anchor="w", padx=3, borderwidth=0,
-                                 font=("Microsoft YaHei UI", 10), takefocus=False,
+                                 font=("Consolas", 9) if column == "code" else ("Microsoft YaHei UI", 10), takefocus=False,
                                  cursor="hand2" if column == "code" else "")
                 self._bind_overlay_mouse(label)
             labels[key] = label

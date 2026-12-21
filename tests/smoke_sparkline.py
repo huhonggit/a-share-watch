@@ -8,9 +8,10 @@ from tkinter import ttk
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import App, DEFAULTS
+from app import App, DEFAULTS, create_desktop_window
 from engine import atomic_json
 from sparkline import make_series
+from ui_theme import colors
 from stock_table import STOCK_ROW_HEIGHT
 from smoke_sources import pump
 from smoke_stock_columns import drag_column
@@ -23,7 +24,7 @@ def smoke():
         directory = Path(temporary)
         stocks = [{"code": f"sh{600000 + index}", "name": f"简图测试{index}", "enabled": True} for index in range(20)]
         atomic_json(directory / "settings.json", dict(DEFAULTS, stocks=stocks, stock_rows=3, native=False, sound=False))
-        root = tk.Tk()
+        root = create_desktop_window()
         root.report_callback_exception = lambda *error: errors.append(error)
         app = App(root, directory, auto_start=False)
         try:
@@ -40,7 +41,7 @@ def smoke():
             root.update()
             assert chart.find_withtag("trace") and chart.find_withtag("previous")
             original = [chart.coords(item) for item in chart.find_withtag("trace")]
-            assert {chart.itemcget(item, "fill") for item in chart.find_withtag("trace")} == {"#d93025", "#008542"}
+            assert {chart.itemcget(item, "fill") for item in chart.find_withtag("trace")} == {colors.DANGER, colors.SUCCESS}
             with patch.object(app.radar, "open") as opened:
                 for stamp in (1000, 1100):
                     chart.event_generate("<ButtonPress-1>", x=20, y=20, time=stamp)
@@ -48,7 +49,7 @@ def smoke():
                 root.update()
                 assert opened.called and opened.call_args.args == (snapshot.code,)
             tree.selection_remove(snapshot.code)
-            for previous, color in ((10, "#d93025"), (12, "#008542")):
+            for previous, color in ((10, colors.DANGER), (12, colors.SUCCESS)):
                 one_side = replace(snapshot, closes=[11, 11.1, 11.2], previous=previous)
                 app.render_snapshot(one_side, 8, 12)
                 root.update()
@@ -120,7 +121,7 @@ def smoke():
             assert not errors, errors
         finally:
             app.close()
-        root = tk.Tk()
+        root = create_desktop_window()
         app = App(root, directory, auto_start=False)
         try:
             root.update()

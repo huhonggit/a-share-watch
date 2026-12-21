@@ -1,23 +1,210 @@
-"""Element 风格的桌面组件：浅色卡片、蓝色主按钮及统一提示框。"""
+"""桌面 Kit 组件，以及原生表格与输入控件使用的共享调色板。"""
 import tkinter as tk
+from contextlib import suppress
 from tkinter import simpledialog, ttk
+from types import SimpleNamespace
 
-BG = "#f5f7fa"
-WHITE = "#ffffff"
-PRIMARY = "#409eff"
-PRIMARY_HOVER = "#66b1ff"
-PRIMARY_PRESSED = "#3a8ee6"
-PRIMARY_LIGHT = "#ecf5ff"
-TEXT = "#303133"
-REGULAR = "#606266"
-MUTED = "#909399"
-DISABLED = "#c0c4cc"
-BORDER = "#dcdfe6"
-LINE = "#ebeef5"
-SUCCESS = "#67c23a"
-WARNING = "#e6a23c"
-DANGER = "#f56c6c"
+import ctk_kit as kit
+from ctk_kit import tokens
+from ctk_kit.core.win32 import clear_window_alpha
+
+DEFAULT_SKIN = "light"
+PAGE_MARGIN = 12
+SKIN_LABELS = {"light": "浅色", "dark": "深色"}
+_DARK_SKIN = kit.theming.current_palette()
+_LIGHT_OVERRIDES = {
+    "COLOR_BG": "#f5f7fa",
+    "COLOR_SIDE": "#eef3f9",
+    "COLOR_TITLEBAR": "#fdfdff",
+    "COLOR_CARD": "#fefeff",
+    "COLOR_INPUT": "#fcfdff",
+    "COLOR_BORDER": "#e4e7ed",
+    "COLOR_BORDER_STRONG": "#dcdfe6",
+    "COLOR_BORDER_INPUT": "#ccd3de",
+    "COLOR_BORDER_INPUT_HOVER": "#9eafc4",
+    "COLOR_BORDER_SUBTLE_HOVER": "#9aabc0",
+    "COLOR_TEXT": "#303133",
+    "COLOR_TEXT_SOFT": "#606266",
+    "COLOR_MUTED": "#727785",
+    "COLOR_FAINT": "#909399",
+    "COLOR_ACCENT": "#176bcc",
+    "COLOR_ACCENT_HOVER": "#125bab",
+    "COLOR_ACTIVE": "#237ccc",
+    "COLOR_ACTIVE_HOVER": "#d9ecff",
+    "COLOR_SOFT_HOVER": "#ecf5ff",
+    "COLOR_SEGMENT_BUTTON": "#317fd3",
+    "COLOR_HOVER_FAINT": "#f0f5fb",
+    "COLOR_DANGER": "#d93025",
+    "COLOR_DANGER_SOFT": "#fef0f0",
+    "COLOR_DANGER_SOFT_HOVER": "#fce2e2",
+    "COLOR_SUCCESS": "#008542",
+    "COLOR_WARNING": "#946200",
+    "COLOR_SCROLLBAR": "#bec8d5",
+    "COLOR_SCROLLBAR_HOVER": "#96a3b5",
+}
+# Kit reassigns live colors by their previous value, so aliases must move together.
+_light_by_dark = {_DARK_SKIN[name]: value for name, value in _LIGHT_OVERRIDES.items()}
+_LIGHT_SKIN = {name: _light_by_dark.get(value, value) for name, value in _DARK_SKIN.items()}
+_COLOR_ROLES = {
+    "BG": "COLOR_BG",
+    "SURFACE": "COLOR_CARD",
+    "INPUT": "COLOR_INPUT",
+    "PRIMARY": "COLOR_ACCENT",
+    "PRIMARY_HOVER": "COLOR_ACCENT_HOVER",
+    "PRIMARY_LIGHT": "COLOR_SOFT_HOVER",
+    "ACTIVE": "COLOR_ACTIVE",
+    "ON_ACCENT": "COLOR_ACCENT_TEXT",
+    "TEXT": "COLOR_TEXT",
+    "REGULAR": "COLOR_TEXT_SOFT",
+    "MUTED": "COLOR_MUTED",
+    "DISABLED": "COLOR_FAINT",
+    "BORDER": "COLOR_BORDER_STRONG",
+    "LINE": "COLOR_BORDER",
+    "SUCCESS": "COLOR_SUCCESS",
+    "WARNING": "COLOR_WARNING",
+    "DANGER": "COLOR_DANGER",
+}
+_CONTROL_COLORS = {
+    "light": {
+        "TAB_BG": "#e4edf9", "TAB_TEXT": "#253952", "TAB_HOVER": "#d0e2f9",
+        "TAB_SELECTED": "#176bcc", "TAB_SELECTED_HOVER": "#125bab",
+        "MENU_BG": "#ffffff", "MENU_HOVER": "#dcecff", "MENU_SELECTED": "#c6dfff",
+    },
+    "dark": {
+        "TAB_BG": "#242d3b", "TAB_TEXT": "#e9eff8", "TAB_HOVER": "#314359",
+        "TAB_SELECTED": "#3a659a", "TAB_SELECTED_HOVER": "#305985",
+        "MENU_BG": "#232a36", "MENU_HOVER": "#3a4860", "MENU_SELECTED": "#365783",
+    },
+}
+colors = SimpleNamespace(**{name: getattr(tokens, token) for name, token in _COLOR_ROLES.items()},
+                         **_CONTROL_COLORS[DEFAULT_SKIN])
 FONT = ("Microsoft YaHei UI", 10)
+
+
+class DesktopWindow(kit.App):
+    """Keep the existing window settings in screen pixels."""
+
+    def minsize(self, width=None, height=None):
+        if width is None:
+            return self.wm_minsize()
+        super().minsize(round(self._reverse_window_scaling(width)),
+                        round(self._reverse_window_scaling(height)))
+        self.wm_minsize(width, height)
+
+    def maxsize(self, width=None, height=None):
+        if width is None:
+            return self.wm_maxsize()
+        super().maxsize(round(self._reverse_window_scaling(width)),
+                        round(self._reverse_window_scaling(height)))
+        self.wm_maxsize(width, height)
+
+    def geometry(self, value=None):
+        return self.wm_geometry(value)
+
+    def destroy(self):
+        # Kit's fast Tcl teardown bypasses Tk's default-root and CTk's widget cleanup.
+        self._cancel_pending_afters()
+        kit.CTk.destroy(self)
+        appearance = kit.ctk.AppearanceModeTracker
+        if self in appearance.app_list:
+            appearance.app_list.remove(self)
+        if not appearance.app_list:
+            appearance.update_loop_running = False
+        scaling = kit.ctk.ScalingTracker
+        for window in tuple(scaling.window_dpi_scaling_dict):
+            if window.tk is self.tk:
+                scaling.window_dpi_scaling_dict.pop(window, None)
+                scaling.window_widgets_dict.pop(window, None)
+        if not scaling.window_widgets_dict:
+            scaling.update_loop_running = False
+
+
+def create_desktop_window():
+    return DesktopWindow(appearance=DEFAULT_SKIN, backdrop="none", icon=False, notifier=False,
+                         remember_geometry=False, remember_theme=False, fg_color=colors.BG)
+
+
+class DesktopTabs(kit.Tabs):
+    """Switch both clicked and programmatic tabs without keeping an old page mapped."""
+
+    def __init__(self, master, **kwargs):
+        super().__init__(master, anchor="nw", **kwargs)
+        self._segmented_button.configure(font=("Microsoft YaHei UI", 13, "bold"))
+        for button in self._segmented_button._buttons_dict.values():
+            button.configure(width=90)
+        self.apply_skin()
+
+    def _set_grid_segmented_button(self):
+        self._segmented_button.grid(row=1, rowspan=2, column=0, sticky="nsw",
+                                    padx=PAGE_MARGIN)
+
+    def _set_grid_current_tab(self):
+        self._tab_dict[self._current_name].grid(
+            row=3, column=0, sticky="nsew", padx=PAGE_MARGIN,
+            pady=self._apply_widget_scaling(max(self._corner_radius, self._border_width)))
+
+    def apply_skin(self):
+        self.configure(segmented_button_fg_color=colors.TAB_BG,
+                       segmented_button_unselected_color=colors.TAB_BG,
+                       segmented_button_unselected_hover_color=colors.TAB_HOVER,
+                       segmented_button_selected_color=colors.TAB_SELECTED,
+                       segmented_button_selected_hover_color=colors.TAB_SELECTED_HOVER)
+        self._paint(self.get())
+
+    def _paint(self, current):
+        for name, button in self._segmented_button._buttons_dict.items():
+            button.configure(text_color=colors.ON_ACCENT if name == current else colors.TAB_TEXT)
+
+    def set(self, name):
+        self.tab(name)  # Validate the name before changing the active page.
+        if name != self.get():
+            # The pinned CTkTabview.set leaves the old tab mapped for 100 ms.
+            self._segmented_button.set(name)
+            self._segmented_button_callback(name)
+
+    def _tab_changed(self):
+        self._paint(self.get())
+        super()._tab_changed()
+
+
+class ThemedOptionMenu(kit.CTkOptionMenu):
+    """匹配当前皮肤的候选行和面板底色。"""
+
+    def __init__(self, parent, **kwargs):
+        super().__init__(parent, **kwargs)
+        self.apply_skin()
+
+    def apply_skin(self):
+        self.configure(fg_color=colors.INPUT, text_color=colors.TEXT,
+                       dropdown_fg_color=colors.MENU_BG, dropdown_hover_color=colors.MENU_HOVER,
+                       dropdown_text_color=colors.TEXT, dropdown_font=("Microsoft YaHei UI", 13))
+
+    def _build_rows(self, listing):
+        listing.master.configure(fg_color=colors.MENU_BG)
+        for widget in (listing, listing.canvas, listing.inner):
+            widget.configure(bg=colors.MENU_BG)
+        super()._build_rows(listing)
+
+    def _row_fg_color(self, value):
+        return colors.MENU_SELECTED if value == self.get() else "transparent"
+
+    def _start_open_anim(self):
+        with suppress(tk.TclError):
+            self._popup.attributes("-alpha", 1.0)
+        with suppress(tk.TclError, OSError):
+            clear_window_alpha(self._popup)
+
+    def _close_menu(self, _event=None, *, animate=False):
+        # Kit's fade-out uses its built-in dark panel color.
+        super()._close_menu(_event, animate=False)
+
+
+def card_content(parent, title, *, fill="x", expand=False, padx=0, pady=0):
+    card = kit.Card(parent, inside_title=title)
+    card.pack(fill=fill, expand=expand, padx=padx, pady=pady)
+    content = kit.Frame(card, fg_color="transparent")
+    content.pack(fill="both", expand=True, padx=16, pady=(8, 10))
+    return content
 
 
 def checkbox_images(root, *, with_text=False):
@@ -25,8 +212,9 @@ def checkbox_images(root, *, with_text=False):
     if not hasattr(root, "_element_checkbox_images"):
         root._element_checkbox_images = {}
     cache = root._element_checkbox_images
-    if with_text in cache:
-        return cache[with_text]
+    key = (colors.BG, with_text)
+    if key in cache:
+        return cache[key]
     scale = max(1, float(root.tk.call("tk", "scaling")) / (4 / 3))
     size = round(14 * scale)
     gap = round(8 * scale) if with_text else 0
@@ -41,12 +229,12 @@ def checkbox_images(root, *, with_text=False):
         disabled = state.startswith("disabled-")
         mark = state.removeprefix("disabled-")
         selected = mark in ("on", "mixed")
-        fill = BG if disabled else PRIMARY if selected else WHITE
-        border = BORDER if disabled or state == "off" else PRIMARY
-        ink = DISABLED if disabled else WHITE
+        fill = colors.BG if disabled else colors.ACTIVE if selected else colors.INPUT
+        border = colors.BORDER if disabled or state == "off" else colors.PRIMARY
+        ink = colors.DISABLED if disabled else colors.ON_ACCENT
         image = tk.PhotoImage(master=root, width=size + gap, height=size)
         for row in range(size):
-            colors = []
+            pixels = []
             for column in range(size):
                 x, y = (column + .5) * 14 / size, (row + .5) * 14 / size
 
@@ -58,7 +246,7 @@ def checkbox_images(root, *, with_text=False):
 
                 if not inside(0):
                     continue
-                if not colors:
+                if not pixels:
                     left = column
                 color = fill if inside(1) else border
                 if selected and inside(1):
@@ -67,11 +255,11 @@ def checkbox_images(root, *, with_text=False):
                     elif mark == "on" and (near_segment(x, y, (3.5, 7), (6, 9.5))
                                             or near_segment(x, y, (6, 9.5), (10.5, 4.5))):
                         color = ink
-                colors.append(color)
-            if colors:
-                image.put("{" + " ".join(colors) + "}", to=(left, row))
+                pixels.append(color)
+            if pixels:
+                image.put("{" + " ".join(pixels) + "}", to=(left, row))
         images[state] = image
-    cache[with_text] = images
+    cache[key] = images
     return images
 
 
@@ -83,8 +271,8 @@ class ElementCheckbutton(tk.Checkbutton):
         self._variable = variable
         super().__init__(parent, text=text, variable=variable, command=command,
                          indicatoron=False, compound="left", onvalue=True, offvalue=False,
-                         tristatevalue=-1, selectcolor=WHITE, bg=WHITE, fg=REGULAR,
-                         activebackground=WHITE, activeforeground=PRIMARY, disabledforeground=DISABLED,
+                         tristatevalue=-1, selectcolor=colors.SURFACE, bg=colors.SURFACE, fg=colors.REGULAR,
+                         activebackground=colors.SURFACE, activeforeground=colors.TEXT, disabledforeground=colors.DISABLED,
                          font=FONT, anchor="w", relief="flat", offrelief="flat", overrelief="flat",
                          borderwidth=0, highlightthickness=0, padx=1, pady=3, takefocus=True, cursor="hand2")
         self._images = checkbox_images(self._root(), with_text=bool(text))
@@ -113,7 +301,7 @@ class ElementCheckbutton(tk.Checkbutton):
             off = "off"
         super().configure(image=self._images[prefix + off], selectimage=self._images[prefix + "on"],
                           tristateimage=self._images[prefix + "mixed"],
-                          fg=DISABLED if disabled else PRIMARY if selected else REGULAR,
+                          fg=colors.DISABLED if disabled else colors.TEXT if selected else colors.REGULAR,
                           cursor="arrow" if disabled else "hand2")
 
     def configure(self, cnf=None, **kwargs):
@@ -128,6 +316,36 @@ class ElementCheckbutton(tk.Checkbutton):
         if event.widget == self:
             self._ready = False
             self._variable.trace_remove("write", self._trace)
+
+
+class TagCombobox(ttk.Combobox):
+    """关闭随表格滚动或切页而隐藏的标签下拉。"""
+
+    def __init__(self, parent, **kwargs):
+        super().__init__(parent, style="Tag.TCombobox", state="readonly",
+                         postcommand=self._prepare_dropdown, **kwargs)
+        self._dropdown = None
+        self.bind("<Unmap>", self.close_dropdown, add="+")
+
+    def _prepare_dropdown(self):
+        if self._dropdown is not None:
+            style_native_dropdown(self)
+            return
+        self._dropdown = self.tk.call("ttk::combobox::PopdownWindow", self)
+        style_native_dropdown(self)
+        # 在 Tk 的 Unmap 恢复逻辑之后清理旧下拉自己的捕获，保留其它窗口的捕获。
+        tag = "TagComboboxPopdown"
+        self.tk.call("bind", tag, "<Unmap>", "if {[string equal [grab current %W] %W]} {grab release %W}")
+        tags = self.tk.splitlist(self.tk.call("bindtags", self._dropdown))
+        self.tk.call("bindtags", self._dropdown, (*tags, tag))
+
+    def close_dropdown(self, _event=None):
+        # 下拉列表是独立的 Tk 窗口，隐藏输入框不会自动释放它的鼠标捕获。
+        popdown = self._dropdown
+        if popdown is not None and self.tk.getboolean(self.tk.call("winfo", "exists", popdown)):
+            if (self.tk.getboolean(self.tk.call("winfo", "ismapped", popdown))
+                    or str(self.tk.call("grab", "current", self)) == str(popdown)):
+                self.tk.call("ttk::combobox::Unpost", self)
 
 
 class TagEditor(ttk.Frame):
@@ -220,79 +438,132 @@ def _button_style(root, style, name, states):
     ]})])
 
 
-def apply_theme(root, stock_row_height):
-    root.configure(bg=BG)
+def style_native_dropdown(widget):
+    listbox = f"{widget}.popdown.f.l"
+    if widget.tk.getboolean(widget.tk.call("winfo", "exists", listbox)):
+        widget.tk.call(listbox, "configure", "-background", colors.MENU_BG,
+                       "-foreground", colors.TEXT, "-selectbackground", colors.MENU_SELECTED,
+                       "-selectforeground", colors.TEXT, "-font", FONT)
+
+
+def apply_theme(root, stock_row_height, skin=DEFAULT_SKIN):
+    if getattr(root, "_ashare_skin", None) == skin:
+        return
+    previous = kit.theming.current_palette()
+    palette = _LIGHT_SKIN if skin == "light" else _DARK_SKIN
+    kit.set_appearance_mode(skin)
+    kit.theming.apply_palette(palette, root=root, shade=False)
+    for name, token in _COLOR_ROLES.items():
+        setattr(colors, name, getattr(tokens, token))
+    for name, value in _CONTROL_COLORS[skin].items():
+        setattr(colors, name, value)
+    root._ashare_skin = skin
+    if isinstance(root, kit.App):
+        kit.set_titlebar_dark(root, skin == "dark")
+    _style_native(root, stock_row_height, skin)
+    replacements = {value: palette[name] for name, value in previous.items() if value != palette[name]}
+    _repaint_native(root, replacements)
+
+
+def _repaint_native(widget, replacements):
+    # Ttk gets its palette from the theme. Update overrides, Canvas chrome and native dialogs too.
+    if isinstance(widget, (DesktopTabs, ThemedOptionMenu)):
+        widget.apply_skin()
+    elif not isinstance(widget, (kit.CTkBaseClass, kit.CTk, kit.CTkToplevel)):
+        options = set(widget.keys())
+        color_keys = ("background", "foreground", "activebackground", "activeforeground",
+                      "disabledforeground", "highlightbackground", "highlightcolor", "selectcolor",
+                      "insertbackground", "selectbackground", "selectforeground")
+        updates = {}
+        for key in options.intersection(color_keys):
+            replacement = replacements.get(str(widget.cget(key)))
+            if replacement is not None:
+                updates[key] = replacement
+        if updates:
+            widget.configure(**updates)
+        if isinstance(widget, ElementCheckbutton):
+            widget._images = checkbox_images(widget._root(), with_text=bool(widget.cget("text")))
+            widget._refresh()
+        if isinstance(widget, ttk.Combobox):
+            style_native_dropdown(widget)
+        if isinstance(widget, tk.Text):
+            for tag, foreground in (("up", colors.DANGER), ("down", colors.SUCCESS)):
+                if tag in widget.tag_names():
+                    widget.tag_configure(tag, foreground=foreground)
+    for child in widget.winfo_children():
+        _repaint_native(child, replacements)
+
+
+def _style_native(root, stock_row_height, skin):
+    if isinstance(root, kit.App):
+        root.configure(fg_color=colors.BG)
+    else:
+        root.configure(bg=colors.BG)
     style = ttk.Style(root)
-    style.theme_use("clam")
-    root._element_button_images = []
-    style.configure(".", font=FONT, background=WHITE, foreground=REGULAR,
-                    bordercolor=BORDER, lightcolor=WHITE, darkcolor=WHITE, troughcolor=BG)
-    style.configure("TFrame", background=WHITE)
-    style.configure("Page.TFrame", background=BG)
-    style.configure("TLabel", background=WHITE, foreground=REGULAR)
-    style.configure("TLabelframe", background=WHITE, bordercolor=LINE, relief="solid", borderwidth=1)
-    style.configure("TLabelframe.Label", background=WHITE, foreground=TEXT, font=(*FONT, "bold"))
-    _button_style(root, style, "TButton", [(WHITE, BORDER), (PRIMARY_LIGHT, "#c6e2ff"),
-                  (WHITE, PRIMARY_PRESSED), (PRIMARY_LIGHT, PRIMARY), (WHITE, LINE)])
-    _button_style(root, style, "Accent.TButton", [(PRIMARY, PRIMARY), (PRIMARY_HOVER, PRIMARY_HOVER),
-                  (PRIMARY_PRESSED, PRIMARY_PRESSED), (PRIMARY_HOVER, PRIMARY), ("#a0cfff", "#a0cfff")])
-    _button_style(root, style, "Danger.TButton", [(DANGER, DANGER), ("#f78989", "#f78989"),
-                  ("#dd6161", "#dd6161"), ("#f78989", DANGER), ("#fab6b6", "#fab6b6")])
-    style.configure("TButton", padding=(16, 8), foreground=REGULAR, background=WHITE, anchor="center")
-    style.map("TButton", foreground=[("disabled", DISABLED), ("pressed", PRIMARY_PRESSED),
-                                      ("active", PRIMARY), ("focus", PRIMARY)])
-    style.configure("Accent.TButton", background=PRIMARY, foreground=WHITE)
-    style.map("Accent.TButton", foreground=[("disabled", WHITE), ("!disabled", WHITE)])
-    style.configure("Danger.TButton", background=DANGER, foreground=WHITE)
-    style.map("Danger.TButton", foreground=[("disabled", WHITE), ("!disabled", WHITE)])
+    theme_name = f"ashare-{skin}"
+    known = theme_name in style.theme_names()
+    if not known:
+        style.theme_create(theme_name, parent="clam")
+    style.theme_use(theme_name)
+    root.option_add("*TCombobox*Listbox.background", colors.MENU_BG)
+    root.option_add("*TCombobox*Listbox.foreground", colors.TEXT)
+    root.option_add("*TCombobox*Listbox.selectBackground", colors.MENU_SELECTED)
+    root.option_add("*TCombobox*Listbox.selectForeground", colors.TEXT)
+    root.option_add("*TCombobox*Listbox.font", FONT)
+    if known:
+        return
+    if not hasattr(root, "_element_button_images"):
+        root._element_button_images = []
+    style.configure(".", font=FONT, background=colors.SURFACE, foreground=colors.REGULAR,
+                    bordercolor=colors.BORDER, lightcolor=colors.SURFACE, darkcolor=colors.SURFACE, troughcolor=colors.BG)
+    style.configure("TFrame", background=colors.SURFACE)
+    style.configure("Page.TFrame", background=colors.BG)
+    style.configure("TLabel", background=colors.SURFACE, foreground=colors.REGULAR)
+    style.configure("TLabelframe", background=colors.SURFACE, bordercolor=colors.LINE, relief="solid", borderwidth=1)
+    style.configure("TLabelframe.Label", background=colors.SURFACE, foreground=colors.TEXT, font=(*FONT, "bold"))
+    _button_style(root, style, "TButton", [(colors.SURFACE, colors.BORDER), (colors.PRIMARY_LIGHT, colors.BORDER),
+                  (colors.SURFACE, colors.PRIMARY_HOVER), (colors.PRIMARY_LIGHT, colors.PRIMARY), (colors.SURFACE, colors.LINE)])
+    _button_style(root, style, "Accent.TButton", [(colors.PRIMARY, colors.PRIMARY), (colors.PRIMARY_HOVER, colors.PRIMARY_HOVER),
+                  (colors.PRIMARY_HOVER, colors.PRIMARY_HOVER), (colors.PRIMARY_HOVER, colors.PRIMARY), (tokens.COLOR_SOFT, tokens.COLOR_SOFT)])
+    _button_style(root, style, "Danger.TButton", [(tokens.COLOR_DANGER_SOFT, colors.DANGER), (tokens.COLOR_DANGER_SOFT_HOVER, tokens.COLOR_DANGER_SOFT_HOVER),
+                  (tokens.COLOR_DANGER_SOFT, tokens.COLOR_DANGER_SOFT), (tokens.COLOR_DANGER_SOFT_HOVER, colors.DANGER), (tokens.COLOR_DANGER_SOFT, tokens.COLOR_DANGER_SOFT)])
+    style.configure("TButton", padding=(16, 8), foreground=colors.REGULAR, background=colors.SURFACE, anchor="center")
+    style.map("TButton", foreground=[("disabled", colors.DISABLED), ("pressed", colors.TEXT),
+                                      ("active", colors.TEXT), ("focus", colors.TEXT)])
+    style.configure("Accent.TButton", background=colors.PRIMARY, foreground=colors.ON_ACCENT)
+    style.map("Accent.TButton", foreground=[("disabled", colors.DISABLED), ("!disabled", colors.ON_ACCENT)])
+    style.configure("Danger.TButton", background=tokens.COLOR_DANGER_SOFT, foreground=colors.DANGER)
+    style.map("Danger.TButton", foreground=[("disabled", colors.DISABLED), ("!disabled", colors.DANGER)])
     style.configure("Compact.Danger.TButton", padding=(8, 3), width=0)
     style.configure("Compact.Accent.TButton", padding=(8, 3), width=0)
-    _button_style(root, style, "TagClose.TButton", [(PRIMARY_LIGHT, PRIMARY_LIGHT), (PRIMARY, PRIMARY),
-                  (PRIMARY_PRESSED, PRIMARY_PRESSED), (PRIMARY, PRIMARY), (PRIMARY_LIGHT, PRIMARY_LIGHT)])
+    _button_style(root, style, "TagClose.TButton", [(colors.PRIMARY_LIGHT, colors.PRIMARY_LIGHT), (colors.PRIMARY, colors.PRIMARY),
+                  (colors.PRIMARY_HOVER, colors.PRIMARY_HOVER), (colors.PRIMARY, colors.PRIMARY), (colors.PRIMARY_LIGHT, colors.PRIMARY_LIGHT)])
     style.configure("TagClose.TButton", padding=(3, 0), width=0)
-    style.map("TagClose.TButton", foreground=[("active", WHITE), ("focus", WHITE), ("!disabled", PRIMARY)])
+    style.map("TagClose.TButton", foreground=[("active", colors.ON_ACCENT), ("focus", colors.ON_ACCENT), ("!disabled", colors.TEXT)])
     style.configure("TagAdd.TButton", padding=(8, 4), width=0)
-    style.configure("Tag.TFrame", background=PRIMARY_LIGHT, borderwidth=1, relief="solid", bordercolor="#d9ecff",
-                    lightcolor="#d9ecff", darkcolor="#d9ecff")
-    style.configure("Tag.TLabel", background=PRIMARY_LIGHT, foreground=PRIMARY)
+    style.configure("Tag.TFrame", background=colors.PRIMARY_LIGHT, borderwidth=1, relief="solid", bordercolor=colors.LINE,
+                    lightcolor=colors.LINE, darkcolor=colors.LINE)
+    style.configure("Tag.TLabel", background=colors.PRIMARY_LIGHT, foreground=colors.TEXT)
     for name in ("TEntry", "TSpinbox", "TCombobox"):
-        style.configure(name, fieldbackground=WHITE, foreground=REGULAR, insertcolor=TEXT,
-                        bordercolor=BORDER, lightcolor=WHITE, darkcolor=WHITE, borderwidth=1,
-                        selectbackground=PRIMARY, selectforeground=WHITE, padding=(8, 5), arrowcolor=MUTED)
-        style.map(name, fieldbackground=[("disabled", BG), ("readonly", WHITE)],
-                  foreground=[("disabled", DISABLED)], bordercolor=[("focus", PRIMARY), ("active", DISABLED)],
-                  lightcolor=[("focus", PRIMARY)], darkcolor=[("focus", PRIMARY)])
+        style.configure(name, fieldbackground=colors.INPUT, foreground=colors.TEXT, insertcolor=colors.TEXT,
+                        bordercolor=colors.BORDER, lightcolor=colors.SURFACE, darkcolor=colors.SURFACE, borderwidth=1,
+                        selectbackground=colors.PRIMARY, selectforeground=colors.ON_ACCENT, padding=(8, 5), arrowcolor=colors.MUTED)
+        style.map(name, fieldbackground=[("disabled", colors.BG), ("readonly", colors.INPUT)],
+                  foreground=[("disabled", colors.DISABLED)], bordercolor=[("focus", colors.PRIMARY), ("active", colors.DISABLED)],
+                  lightcolor=[("focus", colors.PRIMARY)], darkcolor=[("focus", colors.PRIMARY)])
     style.configure("Tag.TCombobox", padding=(8, 3))
-    style.configure("Treeview", rowheight=29, font=FONT, background=WHITE, fieldbackground=WHITE,
-                    foreground=REGULAR, borderwidth=1, bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
+    style.configure("Treeview", rowheight=29, font=FONT, background=colors.SURFACE, fieldbackground=colors.SURFACE,
+                    foreground=colors.REGULAR, borderwidth=1, bordercolor=colors.BORDER, lightcolor=colors.BORDER, darkcolor=colors.BORDER,
                     relief="solid")
-    style.map("Treeview", background=[("selected", PRIMARY_LIGHT)], foreground=[("selected", TEXT)])
+    style.map("Treeview", background=[("selected", colors.PRIMARY_LIGHT)], foreground=[("selected", colors.TEXT)])
     style.configure("Stocks.Treeview", rowheight=stock_row_height)
-    style.configure("Treeview.Heading", background=BG, foreground=REGULAR,
-                    font=(*FONT, "bold"), padding=5, relief="flat", bordercolor=LINE)
-    style.map("Treeview.Heading", background=[("active", PRIMARY_LIGHT)], foreground=[("active", PRIMARY)])
-    # 每个标签使用独立边框，选中和悬停时也保持可见。
-    style.configure("Card.TNotebook", background=BG, borderwidth=1, bordercolor=BORDER,
-                    lightcolor=BORDER, darkcolor=BORDER, tabmargins=(0, 0, 0, 0))
-    image = tk.PhotoImage(master=root, width=3, height=3)
-    image.put(BORDER, to=(0, 0, 3, 3))
-    image.put(BG, (1, 1))
-    root._card_tab_image = image
-    style.element_create("Card.Notebook.tab", "image", image, border=1, sticky="nsew")
-    tab_layout = style.layout("TNotebook.Tab")
-    style.layout("Card.TNotebook.Tab", [("Card.Notebook.tab", tab_layout[0][1])])
-    style.configure("Card.TNotebook.Tab", foreground=MUTED)
-    # Clam 自带选中状态的内边距，显式统一两种状态。
-    style.map("Card.TNotebook.Tab", padding=[("selected", (20, 9)), ("!selected", (20, 9))],
-              foreground=[("selected", PRIMARY)])
+    style.configure("Treeview.Heading", background=colors.BG, foreground=colors.REGULAR,
+                    font=(*FONT, "bold"), padding=5, relief="flat", bordercolor=colors.LINE)
+    style.map("Treeview.Heading", background=[("active", colors.PRIMARY_LIGHT)], foreground=[("active", colors.TEXT)])
     for name in ("Vertical.TScrollbar", "Horizontal.TScrollbar"):
-        style.configure(name, background=BORDER, troughcolor=BG, bordercolor=BG,
-                        arrowcolor=MUTED, lightcolor=BG, darkcolor=BG, gripcount=0, arrowsize=12)
-        style.map(name, background=[("active", DISABLED), ("pressed", MUTED)])
-    root.option_add("*TCombobox*Listbox.background", WHITE)
-    root.option_add("*TCombobox*Listbox.foreground", REGULAR)
-    root.option_add("*TCombobox*Listbox.selectBackground", PRIMARY_LIGHT)
-    root.option_add("*TCombobox*Listbox.selectForeground", PRIMARY)
+        style.configure(name, background=tokens.COLOR_SCROLLBAR, troughcolor=colors.BG, bordercolor=colors.BG,
+                        arrowcolor=colors.MUTED, lightcolor=colors.BG, darkcolor=colors.BG, gripcount=0, arrowsize=12)
+        style.map(name, background=[("active", tokens.COLOR_SCROLLBAR_HOVER), ("pressed", colors.MUTED)])
 
 
 class _StringDialog(simpledialog.Dialog):
@@ -302,8 +573,8 @@ class _StringDialog(simpledialog.Dialog):
         super().__init__(parent, title)
 
     def body(self, master):
-        self.configure(bg=WHITE)
-        master.configure(bg=WHITE)
+        self.configure(bg=colors.SURFACE)
+        master.configure(bg=colors.SURFACE)
         content = ttk.Frame(master, padding=(15, 12, 15, 4))
         content.pack(fill="both", expand=True)
         ttk.Label(content, text=self.message).pack(anchor="w", pady=(0, 8))
@@ -330,10 +601,10 @@ class Dialogs:
     """应用内的 Element 风格模态提示，保持 showinfo/showerror 接口。"""
 
     def showerror(self, title, message, *, parent):
-        return self._show(title, message, parent, DANGER)
+        return self._show(title, message, parent, colors.DANGER)
 
     def showinfo(self, title, message, *, parent):
-        return self._show(title, message, parent, PRIMARY)
+        return self._show(title, message, parent, colors.PRIMARY)
 
     def askstring(self, title, message, *, parent, initialvalue=""):
         return _StringDialog(parent, title, message, initialvalue).result
@@ -344,19 +615,19 @@ class Dialogs:
         window.title(title)
         if parent.winfo_viewable():
             window.transient(parent)
-        window.configure(bg=WHITE)
+        window.configure(bg=colors.SURFACE)
         window.minsize(360, 240)
-        header = tk.Frame(window, bg=WHITE, padx=20, pady=16)
+        header = tk.Frame(window, bg=colors.SURFACE, padx=20, pady=16)
         header.pack(fill="x")
-        tk.Label(header, text="●", bg=WHITE, fg=accent, font=FONT).pack(side="left", padx=(0, 9))
-        tk.Label(header, text=title, bg=WHITE, fg=TEXT,
+        tk.Label(header, text="●", bg=colors.SURFACE, fg=accent, font=FONT).pack(side="left", padx=(0, 9))
+        tk.Label(header, text=title, bg=colors.SURFACE, fg=colors.TEXT,
                  font=("Microsoft YaHei UI", 12, "bold"), anchor="w").pack(side="left")
-        tk.Frame(window, bg=LINE, height=1).pack(fill="x")
+        tk.Frame(window, bg=colors.LINE, height=1).pack(fill="x")
         body = ttk.Frame(window, padding=(20, 14))
         body.pack(fill="both", expand=True)
-        content = tk.Text(body, wrap="word", bg=WHITE, fg=REGULAR, relief="flat", borderwidth=0,
-                          font=FONT, width=54, height=8, selectbackground=PRIMARY_LIGHT,
-                          selectforeground=TEXT, takefocus=True)
+        content = tk.Text(body, wrap="word", bg=colors.SURFACE, fg=colors.REGULAR, relief="flat", borderwidth=0,
+                          font=FONT, width=54, height=8, selectbackground=colors.PRIMARY_LIGHT,
+                          selectforeground=colors.TEXT, takefocus=True)
         content.insert("1.0", str(message))
         content.configure(state="disabled")
         scrollbar = ttk.Scrollbar(body, command=content.yview)

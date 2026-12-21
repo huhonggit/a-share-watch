@@ -13,9 +13,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from ctk_kit import CTkButton
+
 from app_paths import board_formula_path, bundled_formula_paths, resource_path
 from engine import CHINA, atomic_json, china_now
 from daily import DailyAlertGate, DailyBar, DailySnapshot
+from ui_theme import colors
 
 
 def require(condition, message):
@@ -49,7 +52,6 @@ def check_popup_burst(app):
     from collections import Counter
     from concurrent.futures import ThreadPoolExecutor
     from dataclasses import replace
-    from tkinter import ttk
     from engine import Snapshot
 
     root = app.root
@@ -124,8 +126,8 @@ def check_popup_burst(app):
         root.grab_set()
         for wave in range(waves):
             futures = [producers.submit(publish, wave * workers + i) for i in range(workers)]
-            tab = app.records_tab if wave % 4 == 2 else app.watch_tab
-            root.after(0, app.tabs.select, tab)
+            tab = "日志" if wave % 4 == 2 else "盯盘设置"
+            root.after(0, app.tabs.set, tab)
             pump(lambda: all(f.done() for f in futures) and app.messages.empty() and not app.busy)
             for future in futures:
                 future.result()
@@ -133,9 +135,9 @@ def check_popup_burst(app):
                 require(not batches and len(app.pending_popup_events) == workers * len(keys), "模态窗口未暂存全部信号")
                 root.grab_release()
             pump(lambda: sum(received.values()) == (wave + 1) * workers * len(keys))
-            require(app.tabs.select() == str(tab), "并发行情期间页签切换未响应")
+            require(app.tabs.get() == tab, "并发行情期间页签切换未响应")
             if wave % 4 == 1:
-                button = next(w for w in app.popups[-1].winfo_children() if isinstance(w, ttk.Button))
+                button = next(w for w in app.popups[-1].winfo_children() if isinstance(w, CTkButton))
                 button.invoke()
             if wave % 4 == 2:
                 popup = app.popups[-1]
@@ -193,9 +195,9 @@ def check_embedded_icon(executable, icon_path):
         kernel.FreeLibrary(module)
 
 
-def run_self_test(report_path):
+def run_self_test(report_path, *, startup_only=False):
     import tkinter as tk
-    from app import App, DEFAULTS, default_quote_workers
+    from app import App, create_desktop_window, DEFAULTS, default_quote_workers
     from stock_table import STOCK_ROW_HEIGHT
 
     report = {"success": False, "frozen": bool(getattr(sys, "frozen", False)),
@@ -212,13 +214,24 @@ def run_self_test(report_path):
             atomic_json(settings / "settings.json", dict(DEFAULTS, stocks=[], data_source="tdx",
                         settings_version=12, signals=list(DEFAULTS["signals"]) + removed_signals,
                         tdx_dir="removed-path", tdx_auto_refresh=True, sound=False, native=False))
-            root = tk.Tk()
+            root = create_desktop_window()
             app = App(root, settings, auto_start=False)
             cleanup.callback(app.close)
             root.update()
             require(app.formula is not None, "公式加载失败")
             require(not app.formula_status_label.winfo_ismapped(), "已就绪信息未隐藏")
             report["checks"]["ready_formula_information_hidden"] = True
+            if startup_only:
+                require(root.winfo_viewable() and app.watch_tab.winfo_viewable(), "主窗口未显示")
+                deadline = time.monotonic() + 2
+                while not app.stocks.winfo_viewable() and time.monotonic() < deadline:
+                    root.update()
+                    time.sleep(.01)
+                require(app.stocks.winfo_viewable(), "盯盘股票表未显示")
+                report["checks"]["startup_window_visible"] = True
+                report["checks"]["startup_stock_table_visible"] = True
+                report["success"] = True
+                return 0
             require(app.signal_all_var.get() == 1 and app.history_all_var.get() == -1
                     and not app.history_filter_vars["运行"].get(), "全选初始状态或运行记录默认筛选错误")
             original_signals = list(app.config["signals"])
@@ -280,7 +293,8 @@ def run_self_test(report_path):
             require(root.winfo_width() == app.initial_size[0]
                     and root.winfo_height() == app.initial_size[1], "初始窗口尺寸不正确")
             require(app.initial_size[0] == min(round(min(1120, max(800, root.winfo_screenwidth() - 80)) * 1.3), root.maxsize()[0])
-                    and app.initial_size[1] == min(round(min(810, max(540, root.winfo_screenheight() - 100)) * 1.3), root.maxsize()[1]),
+                    and app.initial_size[1] == max(root.minsize()[1], min(
+                        round(min(810, max(540, root.winfo_screenheight() - 100)) * 1.3), root.maxsize()[1])),
                     "默认窗口未增加 30% 或未限制在屏幕范围")
             if app.notifier.added:
                 app.hide_to_tray()
@@ -307,32 +321,32 @@ def run_self_test(report_path):
                             and int(check.grid_info()["column"]) == index % 6
                             for index, check in enumerate(checks.values())), "信号勾选项不是每行六个")
             report["checks"]["six_columns_for_alerts_and_history_filters"] = True
-            require(len(app.tabs.tabs()) == 3 and app.tabs.tabs()[1] == str(app.signals_tab) and app.tabs.select() == str(app.watch_tab)
+            require([app.tabs.get(index) for index in range(4)] == ["盯盘设置", "信号", "日志", "设置"]
+                    and app.tabs.get() == "盯盘设置"
                     and app.stocks.winfo_ismapped() and not app.history.winfo_ismapped(), "默认页签不正确")
-            require(int(app.stocks.cget("height")) == 12, "股票表默认高度未翻倍")
+            window_width, window_height = root.winfo_width(), root.winfo_height()
+            shorter = max(root.minsize()[1], window_height - 100)
             old_height = app.stocks.winfo_height()
-            app.stock_resize.event_generate("<ButtonPress-1>", x=10, y=5, rooty=400)
-            app.stock_resize.event_generate("<B1-Motion>", x=10, y=5, rooty=400 + 2 * STOCK_ROW_HEIGHT)
-            app.stock_resize.event_generate("<ButtonRelease-1>", x=10, y=5, rooty=400 + 2 * STOCK_ROW_HEIGHT)
+            root.geometry(f"{window_width}x{shorter}")
             root.update()
-            require(app.stocks.winfo_height() == old_height + 2 * STOCK_ROW_HEIGHT, "股票表高度未调整")
-            saved_table = json.loads((settings / "settings.json").read_text(encoding="utf-8"))
-            require(saved_table["stock_rows"] == 14, "股票表高度未保存")
-            report["checks"]["two_tabs_default_watch_and_resizable_stock_table"] = True
-            app.tabs.select(app.records_tab)
+            require(abs(old_height - app.stocks.winfo_height() - (window_height - shorter)) <= 2,
+                    "股票表未随窗口高度调整")
+            root.geometry(f"{window_width}x{window_height}")
+            root.update()
+            report["checks"]["four_tabs_default_watch_and_auto_filling_stock_table"] = True
+            app.tabs.set("日志")
             root.update()
             require(app.history.winfo_ismapped() and not app.stocks.winfo_ismapped(), "记录未放入独立页签")
-            window_width, window_height = root.winfo_width(), root.winfo_height()
-            root.geometry(f"{window_width}x{window_height - 100}")
+            root.geometry(f"{window_width}x{shorter}")
             root.update()
             old_height = app.history_panel.winfo_height()
             root.geometry(f"{window_width}x{window_height}")
             root.update()
-            require(abs(app.history_panel.winfo_height() - old_height - 100) <= 2,
+            require(abs(app.history_panel.winfo_height() - old_height - (window_height - shorter)) <= 2,
                     "记录未填满记录页")
             root.geometry(f"{window_width}x{window_height}")
             root.update()
-            app.tabs.select(app.watch_tab)
+            app.tabs.set("盯盘设置")
             root.update()
             require(all(app.stocks.column(column, "width") == width for column, width in
                         {"enabled": 100, "price": 140, "support": 140, "resistance": 140, "time": 250}.items()),
@@ -423,10 +437,10 @@ def run_self_test(report_path):
             require(app.stocks.set("sz000628", "opening") == "9.800"
                     and app.stocks.set("sz000628", "change") == "+2.00%", "开盘价或昨收涨幅显示异常")
             report["checks"]["opening_and_daily_change_columns"] = True
-            previous_tab = app.tabs.select()
-            app.tabs.select(app.watch_tab)
+            previous_tab = app.tabs.get()
+            app.tabs.set("盯盘设置")
             app.stocks.selection_remove(*app.stocks.selection())
-            for current, color in ((10.2, "#d93025"), (10, "#008542"), (9.8, "#008542")):
+            for current, color in ((10.2, colors.DANGER), (10, colors.SUCCESS), (9.8, colors.SUCCESS)):
                 app.render_snapshot(replace(public_snapshot, current=current, previous=10), 9, 11)
                 root.update()
                 chart = app.stocks.sparkline_views["sz000628"]
@@ -438,13 +452,13 @@ def run_self_test(report_path):
                             for column in ("price", "change")), "价格和当日涨幅未按昨收着色")
             with patch.object(app.radar, "open") as open_radar:
                 code_label = app.stocks.code_labels["sz000628"]
-                require(code_label.cget("fg") == "#000000", "股票代码未恢复黑色")
+                require(code_label.cget("fg") == colors.ACTIVE, "股票代码未恢复主题色")
                 code_label.event_generate("<ButtonPress-1>", x=20, y=10, time=10000)
                 code_label.event_generate("<ButtonRelease-1>", x=20, y=10, time=10030)
                 root.update()
                 require(open_radar.call_count == 1 and open_radar.call_args.args == ("sz000628",),
                         "单击股票代码未打开当前股票雷达")
-            app.tabs.select(previous_tab)
+            app.tabs.set(previous_tab)
             root.update()
             report["checks"]["quote_cell_colors_and_single_click_code_radar"] = True
             report["checks"]["taller_stock_rows_with_intraday_sparklines"] = True
@@ -546,7 +560,7 @@ def run_self_test(report_path):
             daily_events = gate.process(daily_snapshot, daily_signals, original_enabled, check_time)
             require(len(daily_events) == 1 and not gate.process(daily_snapshot, daily_signals, original_enabled, check_time),
                     "日线信号或去重失败")
-            app.tabs.select(app.signals_tab)
+            app.tabs.set("信号")
             root.update()
             require(app.signal_table.winfo_ismapped()
                     and ("golden_bull", "toggle") in app.signal_table.actions
@@ -638,9 +652,10 @@ def run_self_test(report_path):
                 require(all(path.resolve().is_relative_to(bundle) for path in app.formula_paths + app.daily_paths),
                         "隔离自检意外依赖了外部公式")
                 report["checks"]["embedded_python_and_tk"] = True
-            app.tabs.select(app.watch_tab)
+            app.tabs.set("设置")
             root.update()
             editor = app.tag_editor
+            require(editor.winfo_ismapped() and app.popup_monitor_select.winfo_ismapped(), "设置页未显示标签或提醒设置")
             for tag in ("普通", "抓板"):
                 require(all(child.winfo_class() != "TButton" for child in editor.chips[tag].winfo_children()),
                         f"默认标签「{tag}」仍显示删除按钮")
@@ -651,6 +666,12 @@ def run_self_test(report_path):
             require(len({(widget.winfo_width(), widget.winfo_height())
                          for widget in (*editor.chips.values(), editor.add_button)}) == 1,
                     "默认标签与新增标签的宽高不一致")
+            app.tabs.set("盯盘设置")
+            deadline = time.monotonic() + 2
+            while not app.stocks.winfo_ismapped() and time.monotonic() < deadline:
+                root.update()
+                time.sleep(.01)
+            root.update()
             stock_select = app.stocks.tag_selects["sz000628"]
             require(stock_select["values"] == app.signal_table.options == ("普通", "抓板", "测试标签"),
                     "标签设置未同步到两个选择器")
@@ -673,7 +694,7 @@ def run_self_test(report_path):
             require(app.notifier.disposed and not app.notifier.added and app.notifier.hwnd is None,
                     "退出后托盘资源未清理")
             app, root = None, None
-            root = tk.Tk()
+            root = create_desktop_window()
             app = App(root, settings, auto_start=False)
             cleanup.callback(app.close)
             root.update()
@@ -695,6 +716,7 @@ def run_self_test(report_path):
             app, root = None, None
         report["success"] = True
     except Exception:
+        report["success"] = False
         report["error"] = traceback.format_exc()
     finally:
         if app:

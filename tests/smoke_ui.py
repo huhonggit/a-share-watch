@@ -4,7 +4,6 @@ import sys
 import tempfile
 import tkinter as tk
 from pathlib import Path
-from tkinter import ttk
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import App, DEFAULTS
@@ -22,6 +21,7 @@ def smoke():
         config.pop("settings_version")
         config["formula"] = "old-path-not-used.txt"
         config["history_height"] = 250
+        config["stock_rows"] = 60
         config["history_hidden_types"] = ["运行", "钱袋子（银河分时）", "主力进场（日线）", "庄"]
         atomic_json(path / "settings.json", config)
         root = tk.Tk()
@@ -42,33 +42,23 @@ def smoke():
         assert "dealer" not in app.config["signals"]
         assert app.config["stocks"][0]["code"] == "sz000628"
         assert "history_height" not in app.config
-        assert len(app.tabs.tabs()) == 3 and app.tabs.select() == str(app.watch_tab)
+        assert app.tabs.get() == "盯盘设置"
         assert app.stocks.winfo_ismapped() and not app.history.winfo_ismapped()
-        # 默认由六行翻倍为十二行，拖动实际事件改变高度并保存。
-        assert int(app.stocks.cget("height")) == 12
-        old_height = app.stocks.winfo_height()
-        app.stock_resize.event_generate("<ButtonPress-1>", x=10, y=5, rooty=400)
-        row_height = int(ttk.Style(root).lookup(app.stocks.cget("style"), "rowheight"))
-        app.stock_resize.event_generate("<B1-Motion>", x=10, y=5, rooty=400 + 3 * row_height)
-        app.stock_resize.event_generate("<ButtonRelease-1>", x=10, y=5, rooty=400 + 3 * row_height)
-        root.update()
-        stock_height = app.stocks.winfo_height()
-        assert stock_height == old_height + 3 * row_height
-        assert app.config["stock_rows"] == 15
+        assert "stock_rows" not in app.config
         app.log("测试", "sz000628", "", "隐藏记录页时也应更新")
         pump(root, lambda: not app.pending_history)
         records = app.history.get_children()
-        app.tabs.select(app.records_tab)
+        app.tabs.set("日志")
         root.update()
         assert app.history.winfo_ismapped() and not app.stocks.winfo_ismapped()
         assert app.history.get_children() == records
-        app.tabs.select(app.watch_tab)
+        app.tabs.set("盯盘设置")
         root.update()
         assert not hasattr(app, "path_var"), "不应显示公式选择"
         assert app.notifier.icon_handle, "应用通知图标加载失败"
         app.setting_vars["interval"].set("1")
         assert app.read_settings() and app.config["interval"] == 1
-        app.tabs.select(app.signals_tab)
+        app.tabs.set("信号")
         root.update()
         table = app.signal_table
         assert table.winfo_ismapped()
@@ -129,7 +119,7 @@ def smoke():
         assert app.popups[0].attributes("-topmost")
         if sys.platform == "win32":
             assert app.notifier.added, "原生通知创建失败"
-        app.tabs.select(app.records_tab)
+        app.tabs.set("日志")
         root.update()
         app.close()
         root = tk.Tk()
@@ -137,9 +127,8 @@ def smoke():
         root.update()
         assert restored.config["tolerance"] == 0.5
         assert restored.config["interval"] == 1
-        assert restored.tabs.select() == str(restored.watch_tab)
-        assert restored.config["stock_rows"] == 15
-        assert restored.stocks.winfo_height() == stock_height
+        assert restored.tabs.get() == "盯盘设置"
+        assert "stock_rows" not in restored.config
         assert restored.config["stocks"][0]["code"] == "sz000628"
         assert restored.config["stocks"][1]["code"] == "sh600000"
         assert "dealer" not in restored.config["signals"]

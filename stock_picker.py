@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from tkinter import ttk
 
 from engine import normalize_code
-from ui_theme import BORDER, WHITE, MUTED
+from ui_theme import colors
 
 
 class StockPicker(ttk.Frame):
@@ -108,7 +108,7 @@ class StockPicker(ttk.Frame):
             self.popup.withdraw()
             self.popup.overrideredirect(True)
             self.popup.transient(self.winfo_toplevel())
-            self.popup.configure(bg=BORDER, padx=1, pady=1)
+            self.popup.configure(bg=colors.BORDER, padx=1, pady=1)
             self.tree = ttk.Treeview(self.popup, columns=("code", "name", "initials", "market"),
                                      show="headings", selectmode="browse", height=6)
             for column, label, width in (("code", "代码", 90), ("name", "股票名称", 165),
@@ -120,7 +120,7 @@ class StockPicker(ttk.Frame):
             self.tree.bind("<Return>", self.submit)
             self.tree.bind("<Escape>", lambda _: self.dismiss())
             self.tree.bind("<FocusOut>", lambda _: self.hide_later())
-            ttk.Label(self.popup, textvariable=self.hint, foreground=MUTED, wraplength=480, padding=8).pack(fill="x")
+            ttk.Label(self.popup, textvariable=self.hint, foreground=colors.MUTED, wraplength=480, padding=8).pack(fill="x")
         self.tree.delete(*self.tree.get_children())
         for index, stock in enumerate(self.results):
             self.tree.insert("", "end", iid=str(index), values=(stock.code[2:], stock.name, stock.initials, stock.market))

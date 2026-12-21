@@ -1,0 +1,75 @@
+1<?xml version="1.0" encoding="utf-8"?>
+2<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+3    package="com.asharewatch.mobile"
+4    android:versionCode="3"
+5    android:versionName="1.0.2" >
+6
+7    <uses-sdk
+8        android:minSdkVersion="26"
+8-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml
+9        android:targetSdkVersion="34" />
+9-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml
+10
+11    <uses-permission android:name="android.permission.INTERNET" />
+11-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:2:5-67
+11-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:2:22-64
+12    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+12-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:3:5-77
+12-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:3:22-74
+13    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+13-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:4:5-77
+13-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:4:22-74
+14    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+14-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:5:5-87
+14-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:5:22-84
+15
+16    <queries>
+16-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:6:5-8:15
+17        <intent>
+17-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:7:9-85
+18            <action android:name="android.intent.action.TTS_SERVICE" />
+18-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:7:17-76
+18-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:7:25-73
+19        </intent>
+20    </queries>
+21
+22    <application
+22-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:9:5-22:19
+23        android:allowBackup="false"
+23-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:10:9-36
+24        android:debuggable="true"
+25        android:icon="@drawable/ic_watch"
+25-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:11:9-42
+26        android:label="A 股盯盘"
+26-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:12:9-30
+27        android:theme="@style/AppTheme" >
+27-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:13:9-40
+28        <activity
+28-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:14:9-19:20
+29            android:name="com.asharewatch.mobile.MainActivity"
+29-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:14:19-47
+30            android:exported="true" >
+30-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:14:48-71
+31            <intent-filter>
+31-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:15:13-18:29
+32                <action android:name="android.intent.action.MAIN" />
+32-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:16:17-69
+32-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:16:25-66
+33
+34                <category android:name="android.intent.category.LAUNCHER" />
+34-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:17:17-77
+34-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:17:27-74
+35            </intent-filter>
+36        </activity>
+37
+38        <service
+38-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:20:9-21:56
+39            android:name="com.asharewatch.mobile.WatchService"
+39-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:20:18-46
+40            android:exported="false"
+40-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:20:47-71
+41            android:foregroundServiceType="dataSync" />
+41-->D:\a-share-watch\android\app\src\main\AndroidManifest.xml:21:13-53
+42    </application>
+43
+44</manifest>

@@ -4,13 +4,13 @@ import ctypes
 import subprocess
 import sys
 import tempfile
-import tkinter as tk
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import App, DEFAULTS
+from ui_theme import colors
+from app import App, DEFAULTS, create_desktop_window
 from engine import atomic_json
 from radar import RadarLauncher
 from smoke_sources import pump
@@ -22,14 +22,14 @@ def ui_smoke():
         directory = Path(temporary)
         stocks = [{"code": "sh688172", "name": "燕东微", "enabled": True}]
         atomic_json(directory / "settings.json", dict(DEFAULTS, stocks=stocks, native=False, sound=False))
-        root = tk.Tk()
+        root = create_desktop_window()
         root.report_callback_exception = lambda *error: errors.append(error)
         app = App(root, directory, auto_start=False)
         try:
             root.update()
             tree = app.stocks
             label = tree.code_labels["sh688172"]
-            assert label.winfo_ismapped() and label.cget("fg") == "#000000"
+            assert label.winfo_ismapped() and label.cget("fg") == colors.ACTIVE
             assert not tree.item("sh688172", "tags"), "代码颜色不应影响整行"
             with patch.object(app.radar, "open") as opened:
                 x, y, width, height = tree.bbox("sh688172", "name")
@@ -89,7 +89,7 @@ def lifecycle_smoke(executable, *, frozen=True):
     errors = []
     with tempfile.TemporaryDirectory(prefix="radar-lifecycle-") as temporary:
         directory = Path(temporary)
-        root = tk.Tk()
+        root = create_desktop_window()
         launcher = RadarLauncher(root, directory, errors.append)
         process = None
         second_process = None
@@ -157,4 +157,4 @@ if __name__ == "__main__":
     lifecycle_smoke(sys.executable, frozen=False)
     with tempfile.TemporaryDirectory(prefix="radar-smoke-") as temporary:
         webview_smoke([sys.executable, str(Path(__file__).resolve().parents[1] / "app.py")], Path(temporary))
-    print("RADAR SMOKE PASSED: black code cells, name click/row double-click/code overlay, default chart, auto-query, resized-window persistence and restart")
+    print("RADAR SMOKE PASSED: themed code cells, name click/row double-click/code overlay, default chart, auto-query, resized-window persistence and restart")

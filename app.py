@@ -24,8 +24,13 @@ from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
 from tkinter import filedialog, ttk
-from ui_theme import (BG, WHITE, PRIMARY, TEXT, REGULAR, MUTED, LINE,
-                      SUCCESS, WARNING, DANGER, ElementCheckbutton, TagEditor, apply_theme, dialogs as messagebox)
+
+import ctk_kit as kit
+from ctk_kit import tokens
+
+from ui_theme import (DEFAULT_SKIN, PAGE_MARGIN, SKIN_LABELS, DesktopTabs, ElementCheckbutton, TagEditor,
+                      ThemedOptionMenu, apply_theme, card_content, colors, create_desktop_window,
+                      dialogs as messagebox)
 
 from engine import (AlertGate, BOARD_SIGNALS, BUILTIN_DEFAULT_SIGNAL_ALIASES, BUILTIN_ORIGINAL_SIGNAL_NAMES, Formula, SIGNALS, atomic_json, canonical_signal_label, china_now,
                     is_fresh, normalize_code)
@@ -47,6 +52,9 @@ from history_store import AlertHistoryWriter, HistoryStore
 from windows_shell import TaskbarIdentity, WindowResizeRedraw, WindowsTray, fit_initial_window, normalize_window_size, show_alert_window
 from windows_shell import display_monitors, set_startup_enabled, startup_enabled
 
+WATCH_PAGE, SIGNALS_PAGE, RECORDS_PAGE, SETTINGS_PAGE = PAGE_NAMES = ("盯盘设置", "信号", "日志", "设置")
+POPUP_POSITIONS = ("右下角", "左下角", "右上角", "左上角")
+
 DEFAULT_TAG = "普通"
 BOARD_TAG = "抓板"
 LEGACY_BOARD_TAG = "打板"
@@ -60,6 +68,7 @@ STOCK_COLUMNS = (
 )
 DEFAULTS = {
     "tags": list(DEFAULT_TAGS), "signal_tags": {},
+    "ui_skin": DEFAULT_SKIN,
     "settings_version": 17, "stocks": [], "signals": list(SIGNALS), "imported_formulas": [], "signal_aliases": BUILTIN_DEFAULT_SIGNAL_ALIASES,
     "data_source": "public", "tdx_watchlist_root": "",
     "interval": 3, "cooldown": 10, "tolerance": 0.3, "duration": 8,
@@ -67,7 +76,6 @@ DEFAULTS = {
     "speech_volume": 100, "speech_speed": "1",
     "popup_position": "右下角",
     "popup_monitor": "",
-    "stock_rows": 12,
     "stock_column_widths": {},
     "window_size": None,
     "history_hidden_types": ["运行"],
@@ -141,7 +149,7 @@ def default_quote_workers():
 
 def apply_app_icon(root, data_dir=None):
     root._app_icon_path = persistent_icon_path(data_dir)
-    root._app_icon = tk.PhotoImage(file=str(resource_path("app.png")))
+    root._app_icon = tk.PhotoImage(master=root, file=str(resource_path("app.png")))
     root.iconphoto(True, root._app_icon)
     if os.name == "nt":
         root.iconbitmap(str(root._app_icon_path))
@@ -161,16 +169,16 @@ def notification_change(event):
     return f"涨幅 {change:+.2f}%", "up" if change > 0 else "down"
 
 
-def popup_y(x, width, height, top, bottom, occupied):
-    """Return the lowest clear position, allowing room for the title bar and gap."""
+def popup_y(x, width, height, top, bottom, occupied, *, from_top=False):
+    """Find space starting from the selected edge, with room for window decorations."""
     gap = 42
-    y = bottom - height - 18
-    for ox, oy, ow, oh in sorted(occupied, key=lambda rect: rect[1], reverse=True):
+    y = top + 18 if from_top else bottom - height - 18
+    for ox, oy, ow, oh in sorted(occupied, key=lambda rect: rect[1], reverse=not from_top):
         if oy >= bottom or oy + oh <= top:
             continue
         if x < ox + ow and ox < x + width and y < oy + oh + gap and oy < y + height + gap:
-            y = oy - height - gap
-    return y if y >= top else None
+            y = oy + oh + gap if from_top else oy - height - gap
+    return y if top <= y <= bottom - height else None
 
 
 class App:
@@ -188,6 +196,8 @@ class App:
             if not isinstance(config, dict):
                 raise ValueError("配置应为 JSON 对象")
             self.config.update(config)
+            if self.config["ui_skin"] not in tuple(SKIN_LABELS):
+                self.config["ui_skin"] = DEFAULT_SKIN
             if not isinstance(self.config["popup_monitor"], str):
                 self.config["popup_monitor"] = DEFAULTS["popup_monitor"]
             # 老版本未配置钱袋子，升级时仅补上新信号，保留原股票与其他勾选状态。
@@ -219,6 +229,7 @@ class App:
             self.config.pop("tdx_auto_refresh", None)
             self.config.pop("formula", None)
             self.config.pop("history_height", None)
+            self.config.pop("stock_rows", None)
             self.config.pop("short_term_signals", None)
             self.config["stock_column_widths"] = normalize_stock_widths(self.config.get("stock_column_widths"))
             self.config["window_size"] = normalize_window_size(self.config.get("window_size"))
@@ -301,7 +312,6 @@ class App:
         self.snapshots = {}
         self.stock_search = StockSearch(self.data_dir / "stock_catalog.json")
         self.picked_name = ""
-        self.stock_height_drag = None
         self.stock_width_drag = False
         self.stock_width_timer = None
         self.stock_names_save_timer = None
@@ -373,15 +383,13 @@ class App:
             raise ValueError("语音音量需在 0–100 之间")
         if settings["speech_speed"] not in SPEECH_RATES:
             raise ValueError("语音倍速需为 1、1.5 或 2")
-        if settings["popup_position"] not in ("左下角", "右下角"):
+        if settings["popup_position"] not in POPUP_POSITIONS:
             raise ValueError("弹窗位置需为左下角或右下角")
         if not set(settings["signals"]).issubset(self.signal_labels()):
             raise ValueError("包含未知信号")
         if (not isinstance(settings["history_hidden_types"], list)
                 or not all(isinstance(value, str) and value for value in settings["history_hidden_types"])):
             raise ValueError("记录类型筛选设置格式错误")
-        if type(settings["stock_rows"]) is not int or not 3 <= settings["stock_rows"] <= 60:
-            raise ValueError("股票表显示行数需要在 3–60 行之间")
         if not isinstance(settings["stocks"], list):
             raise ValueError("股票列表格式错误")
         codes = set()
@@ -397,221 +405,128 @@ class App:
         root.title("A 股盯盘 · 分时与日线信号提醒")
         self.initial_size = fit_initial_window(root, self.config["window_size"])
         self.last_normal_size = self.initial_size
-        apply_theme(root, STOCK_ROW_HEIGHT)
-        header = tk.Frame(root, bg=WHITE, padx=22, pady=16)
-        header.pack(fill="x")
-        tk.Label(header, text="A 股盯盘", fg=TEXT, bg=WHITE,
-                 font=("Microsoft YaHei UI", 21, "bold")).pack(side="left")
-        tk.Label(header, text="分时与日线信号  /  自选股票  /  Windows 提醒", fg=MUTED, bg=WHITE,
-                 font=("Microsoft YaHei UI", 10)).pack(side="left", padx=22, pady=(10, 0))
-        self.run_label = tk.Label(header, text="● 已停止", fg=WARNING, bg=WHITE,
-                                  font=("Microsoft YaHei UI", 11, "bold"))
-        self.run_label.pack(side="right")
-        self.page_area = ttk.Frame(root)
+        apply_theme(root, STOCK_ROW_HEIGHT, self.config["ui_skin"])
+        header = kit.Card(root, fg_color=tokens.COLOR_TITLEBAR)
+        header.pack(fill="x", padx=PAGE_MARGIN, pady=(10, 2))
+        heading = kit.PageHeader(header, "A 股盯盘")
+        heading.pack(padx=22, pady=(7, 8), fill="x")
+        self.run_label = heading.info
+        self.run_label.configure(text="● 已停止", text_color=colors.WARNING)
+        self.status_var = tk.StringVar(value="启动后自动盯盘；关闭窗口将停止监控，最小化可继续运行。")
+        self.page_area = ttk.Frame(root, style="Page.TFrame")
         self.page_area.pack(fill="both", expand=True)
-        self.tabs = ttk.Notebook(self.page_area, style="Card.TNotebook")
+        self.tabs = DesktopTabs(self.page_area, values=PAGE_NAMES, fg_color=colors.BG, bg_color=colors.BG,
+                                border_width=0)
         self.tabs.place(x=0, y=0)
         self.page_area.bind("<Configure>", self.fit_pages)
-        self.watch_tab = ttk.Frame(self.tabs, style="Page.TFrame")
-        self.signals_tab = ttk.Frame(self.tabs, style="Page.TFrame")
-        self.records_tab = ttk.Frame(self.tabs, style="Page.TFrame")
-        self.tabs.add(self.watch_tab, text="盯盘设置")
-        self.tabs.add(self.signals_tab, text="信号")
-        self.tabs.add(self.records_tab, text="日志")
-        self.tabs.select(self.watch_tab)
-        scroll_area = ttk.Frame(self.watch_tab)
-        scroll_area.pack(fill="both", expand=True)
-        self.body_canvas = tk.Canvas(scroll_area, highlightthickness=0, bg=BG)
-        body_scroll = ttk.Scrollbar(scroll_area, orient="vertical", command=self.body_canvas.yview)
-        body_scroll.pack(side="right", fill="y")
-        self.body_canvas.pack(side="left", fill="both", expand=True)
-        self.body_canvas.configure(yscrollcommand=body_scroll.set)
-        body = ttk.Frame(self.body_canvas, padding=(18, 12), style="Page.TFrame")
-        body_window = self.body_canvas.create_window((0, 0), window=body, anchor="nw")
-        self.fit_scrolling_frame(self.body_canvas, body_window, body)
-
-        def scroll_body(event):
-            if self.tabs.select() != str(self.watch_tab):
-                return
-            if isinstance(event.widget, (ttk.Treeview, ttk.Combobox, ttk.Spinbox)):
-                return
-            self.body_canvas.yview_scroll(-int(event.delta / 120), "units")
-
-        root.bind("<MouseWheel>", scroll_body, add="+")
-        market = ttk.Frame(body)
+        self.watch_tab, self.signals_tab, self.records_tab, self.settings_tab = (
+            self.tabs.tab(name) for name in PAGE_NAMES
+        )
+        actions = ttk.Frame(self.watch_tab, padding=(0, 8), style="Page.TFrame")
+        actions.pack(side="bottom", fill="x")
+        self.start_button = kit.PrimaryButton(actions, "开始盯盘", self.toggle_monitoring, width=108, height=36)
+        self.start_button.pack(side="left")
+        kit.SecondaryButton(actions, "刷新行情", self.refresh_once, width=98, height=34).pack(side="left", padx=6)
+        kit.SecondaryButton(actions, "打开数据目录", self.open_data_dir, width=114, height=34).pack(side="right")
+        ttk.Label(self.watch_tab, textvariable=self.status_var, foreground=colors.REGULAR,
+                  wraplength=1020).pack(side="bottom", fill="x", pady=(4, 0))
+        body = ttk.Frame(self.watch_tab, padding=(0, 12), style="Page.TFrame")
+        body.pack(fill="both", expand=True)
+        market = ttk.Frame(body, style="Page.TFrame")
         market.pack(fill="x", pady=(0, 5))
         ttk.Label(market, text="行情数据").pack(side="left", padx=(0, 8))
-        ttk.Label(market, text="公开分时 · 多线程获取", foreground=PRIMARY).pack(side="left")
-        ttk.Label(market, text="分时与日线独立请求，股票支持代码、名称、拼音首字母检索", foreground=MUTED).pack(side="left", padx=12)
-        tag_settings = ttk.Labelframe(body, text="标签设置", padding=10)
-        tag_settings.pack(fill="x", pady=(0, 8))
-        self.tag_editor = TagEditor(tag_settings, self.config["tags"], DEFAULT_TAGS, self.add_tag, self.remove_tag)
-        self.tag_editor.pack(fill="x")
+        ttk.Label(market, text="公开分时 · 多线程获取", foreground=colors.ACTIVE).pack(side="left")
+        ttk.Label(market, text="股票支持代码、名称和首字母搜索", foreground=colors.MUTED).pack(side="left", padx=12)
         self.formula_status = tk.StringVar()
-        self.formula_status_label = ttk.Label(body, wraplength=1020, foreground=DANGER)
-        group = ttk.Labelframe(body, text="盯盘股票（点击代码、名称或双击行查看大单雷达）", padding=10)
-        group.pack(fill="x")
+        self.formula_status_label = ttk.Label(body, wraplength=1020, foreground=colors.DANGER)
+        group = card_content(body, "盯盘股票（点击代码、名称或双击行查看大单雷达）",
+                             fill="both", expand=True)
         toolbar = ttk.Frame(group)
         toolbar.pack(fill="x", pady=(0, 8))
-        ttk.Label(toolbar, text="代码 / 首字母").pack(side="left")
+        stock_fields = ttk.Frame(toolbar)
+        stock_actions = ttk.Frame(toolbar)
+        ttk.Label(stock_fields, text="代码 / 首字母").pack(side="left")
         self.code_var, self.name_var = tk.StringVar(), tk.StringVar()
-        self.stock_picker = StockPicker(toolbar, self.code_var, self.stock_search, self.search_context,
+        self.stock_picker = StockPicker(stock_fields, self.code_var, self.stock_search, self.search_context,
                                         self.pick_stock, self.add_stock, self.clear_picked_name)
         self.stock_picker.pack(side="left", padx=6)
-        ttk.Label(toolbar, text="备注名称（可选）").pack(side="left")
-        ttk.Entry(toolbar, textvariable=self.name_var, width=13).pack(side="left", padx=6)
-        ttk.Button(toolbar, text="添加", style="Accent.TButton", command=self.add_stock).pack(side="left", padx=3)
-        ttk.Button(toolbar, text="编辑", command=self.edit_stock).pack(side="left", padx=3)
-        ttk.Button(toolbar, text="启用 / 暂停", command=self.toggle_stock).pack(side="left", padx=3)
-        ttk.Button(toolbar, text="删除", command=self.remove_stock).pack(side="left", padx=3)
+        ttk.Label(stock_fields, text="备注名称（可选）").pack(side="left")
+        kit.CTkEntry(stock_fields, textvariable=self.name_var, width=105).pack(side="left", padx=6)
+        kit.PrimaryButton(stock_actions, "添加", self.add_stock, width=72, height=34).pack(side="left", padx=3)
+        kit.SecondaryButton(stock_actions, "编辑", self.edit_stock, width=72, height=34).pack(side="left", padx=3)
+        kit.SecondaryButton(stock_actions, "启用 / 暂停", self.toggle_stock, width=94, height=34).pack(side="left", padx=3)
+        kit.DangerButton(stock_actions, "删除", self.remove_stock, width=72, height=34).pack(side="left", padx=3)
+        self.place_control_groups(toolbar, stock_fields, stock_actions)
         import_bar = ttk.Frame(group)
         import_bar.pack(fill="x", pady=(0, 8))
-        ttk.Button(import_bar, text="导入通达信自选", command=self.import_tdx_watchlist).pack(side="left")
-        ttk.Button(import_bar, text="设置通达信目录", command=self.configure_tdx_watchlist).pack(side="left", padx=6)
+        kit.SecondaryButton(import_bar, "导入通达信自选", self.import_tdx_watchlist, width=135, height=34).pack(side="left")
+        kit.SecondaryButton(import_bar, "设置通达信目录", self.configure_tdx_watchlist, width=135, height=34).pack(side="left", padx=6)
         columns = tuple(key for key, _, _ in STOCK_COLUMNS)
-        self.stock_table_slot = ttk.Frame(group)
-        self.stock_table_slot.pack(fill="x")
-        self.stock_table_slot.pack_propagate(False)
-        table = self.stock_table_panel = ttk.Frame(self.stock_table_slot)
+        table = ttk.Frame(group)
+        table.pack(fill="both", expand=True)
         self.stocks = StockTable(table, columns=columns, show="headings", tags=self.config["tags"],
-                                 change_tag=self.change_stock_tag, height=self.config["stock_rows"],
+                                 change_tag=self.change_stock_tag, height=1,
                                  selectmode="extended", style="Stocks.Treeview")
         for key, label, width in STOCK_COLUMNS:
             self.stocks.heading(key, text=label)
             self.stocks.column(key, width=self.config["stock_column_widths"].get(key, width), minwidth=45, stretch=False)
-        scrollbar = ttk.Scrollbar(table, orient="vertical", command=self.stocks.yview)
-        self.stocks.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="right", fill="y")
         horizontal = ttk.Scrollbar(table, orient="horizontal", command=self.stocks.xview)
         horizontal.pack(side="bottom", fill="x")
         self.stocks.configure(xscrollcommand=horizontal.set)
-        self.stocks.pack(fill="both", expand=True)
-        self.stock_table_slot.configure(height=self.stocks.winfo_reqheight() + horizontal.winfo_reqheight())
         self.watch_tab.bind("<Map>", self.schedule_stock_table, add="+")
         self.watch_tab.bind("<Unmap>", self.hide_stock_table, add="+")
         self.stocks.bind("<ButtonPress-1>", self.begin_stock_width_resize)
         self.stocks.bind("<ButtonRelease-1>", self.stock_clicked, add="+")
         self.stocks.bind("<Double-1>", self.stock_double_clicked)
         self.stocks.bind("<<StockRowDoubleClick>>", self.stock_double_clicked)
-        self.stock_resize = tk.Label(group, text="────  上下拖动调整股票表高度  ────", cursor="sb_v_double_arrow",
-                                     bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9), pady=2)
-        self.stock_resize.pack(fill="x", pady=(5, 0))
-        self.stock_resize.bind("<ButtonPress-1>", self.begin_stock_resize)
-        self.stock_resize.bind("<B1-Motion>", self.resize_stock_height)
-        self.stock_resize.bind("<ButtonRelease-1>", self.save_stock_height)
-        settings = ttk.Labelframe(body, text="提醒设置", padding=10)
-        settings.pack(fill="x", pady=10)
         self.build_signal_table()
-        options = ttk.Frame(settings)
-        options.pack(fill="x", pady=(7, 0))
-        ttk.Label(options, text="提醒方式：").pack(side="left", padx=(0, 6))
-        self.sound_var = tk.BooleanVar(value=self.config["sound"])
-        self.native_var = tk.BooleanVar(value=self.config["native"])
-        self.sound_check = self.checkbox(options, "提示音", self.sound_var)
-        self.sound_check.pack(side="left", padx=(0, 22))
-        self.native_check = self.checkbox(options, "系统通知", self.native_var)
-        self.native_check.pack(side="left", padx=(0, 22))
-        self.speech_var = tk.BooleanVar(value=self.config["speech"])
-        self.speech_check = self.checkbox(options, "语音播报", self.speech_var)
-        self.speech_check.pack(side="left", padx=(0, 22))
-        ttk.Label(options, text="语音音量").pack(side="left", padx=(0, 5))
-        self.speech_volume_var = tk.StringVar(value=f'{self.config["speech_volume"]}%')
-        volume = ttk.Combobox(options, textvariable=self.speech_volume_var, width=5,
-                              state="readonly", values=[f"{value}%" for value in range(0, 101, 5)])
-        volume.pack(side="left", padx=(0, 14))
-        ttk.Label(options, text="倍速").pack(side="left", padx=(0, 5))
-        self.speech_speed_var = tk.StringVar(value=f'{self.config["speech_speed"]} 倍')
-        speed = ttk.Combobox(options, textvariable=self.speech_speed_var, width=6,
-                             state="readonly", values=[f"{value} 倍" for value in SPEECH_RATES])
-        speed.pack(side="left")
-        for widget in (volume, speed):
-            widget.bind("<<ComboboxSelected>>", self.apply_speech_settings)
-        controls = ttk.Frame(settings)
-        controls.pack(fill="x", pady=(10, 5))
-        timing = ttk.Frame(controls)
-        timing.grid(row=0, column=0, sticky="w")
-        placement = ttk.Frame(controls)
-        placement.grid(row=0, column=1, sticky="w")
-        self.setting_vars = {}
-        for field, label, width in (("interval", "轮询秒", 5), ("cooldown", "同类提醒间隔秒", 6),
-                                    ("tolerance", "接近价位阈值 %", 5), ("duration", "弹窗秒", 5)):
-            ttk.Label(timing, text=label).pack(side="left", padx=(0, 5))
-            var = tk.StringVar(value=str(self.config[field]))
-            self.setting_vars[field] = var
-            widget = (ttk.Spinbox(timing, textvariable=var, width=width, from_=1, to=3600)
-                      if field == "interval" else ttk.Entry(timing, textvariable=var, width=width))
-            widget.pack(side="left", padx=(0, 14))
-        ttk.Label(placement, text="弹窗位置").pack(side="left", padx=(0, 5))
-        self.popup_position_var = tk.StringVar(value=self.config["popup_position"])
-        position = ttk.Combobox(placement, textvariable=self.popup_position_var, width=7,
-                                state="readonly", values=("右下角", "左下角"))
-        position.pack(side="left", padx=(0, 14))
-        position.bind("<<ComboboxSelected>>", self.apply_popup_position)
-        ttk.Label(placement, text="弹窗显示器").pack(side="left", padx=(0, 5))
-        self.popup_monitor_select = ttk.Combobox(placement, width=10, state="readonly",
-                                                 postcommand=self.refresh_popup_monitors)
-        self.popup_monitor_select.pack(side="left")
-        self.popup_monitor_select.bind("<<ComboboxSelected>>", self.apply_popup_monitor)
-        self.refresh_popup_monitors()
+        self.build_settings_page()
 
-        def align_popup_controls(event):
-            inline = event.width >= timing.winfo_reqwidth() + placement.winfo_reqwidth()
-            row = 0 if inline else 1
-            if placement.grid_info()["row"] != row:
-                placement.grid_configure(row=row, column=1 if inline else 0, columnspan=1 if inline else 2,
-                                         pady=0 if inline else (6, 0))
+        def scroll_body(event):
+            page = self.tabs.get()
+            canvas = self.settings_canvas if page == SETTINGS_PAGE else None
+            if page == RECORDS_PAGE and str(event.widget).startswith(str(self.history_filter_canvas)):
+                canvas = self.history_filter_canvas
+            if canvas is not None and not isinstance(event.widget, (ttk.Treeview, ttk.Combobox, ttk.Spinbox)):
+                canvas.yview_scroll(-int(event.delta / 120), "units")
 
-        controls.bind("<Configure>", align_popup_controls)
-        self.startup_var = tk.BooleanVar(value=False)
-        if os.name == "nt":
-            try:
-                self.startup_var.set(startup_enabled())
-            except OSError as error:
-                self.startup_errors.append(f"读取开机启动设置失败：{error}")
-            self.checkbox(settings, "开机自动启动", self.startup_var, self.apply_startup_setting).pack(
-                anchor="w", pady=(5, 0))
-        ttk.Label(settings, text="按已完成分钟计算；首次启动不补弹历史。‘压’表示进入阻力附近，默认距离 ≤ 0.3%。",
-                  foreground=MUTED).pack(anchor="w", pady=(5, 0))
-        ttk.Label(settings, text="日线：按当日不复权 K 线预警，每股每信号每天一次；盘中未收盘，信号可能变化。旧日线不弹窗。",
-                  foreground=MUTED).pack(anchor="w")
-        actions = ttk.Frame(self.watch_tab, padding=(18, 8))
-        actions.pack(side="bottom", fill="x")
-        self.start_button = ttk.Button(actions, text="开始盯盘", style="Accent.TButton", command=self.toggle_monitoring)
-        self.start_button.pack(side="left")
-        ttk.Button(actions, text="保存设置", command=self.save_settings).pack(side="left", padx=6)
-        ttk.Button(actions, text="刷新行情", command=self.refresh_once).pack(side="left", padx=6)
-        ttk.Button(actions, text="测试弹窗", command=self.test_popup).pack(side="left", padx=6)
-        ttk.Button(actions, text="打开数据目录", command=self.open_data_dir).pack(side="right")
-        self.history_panel = ttk.Labelframe(self.records_tab, text="日志（最近3天，自动保存，双击查看详情）", padding=6)
-        self.history_panel.pack(fill="both", expand=True, padx=12, pady=10)
-        history = self.history_panel
+        root.bind("<MouseWheel>", scroll_body, add="+")
+        history = card_content(self.records_tab, "日志（最近 3 天，双击查看详情）",
+                               fill="both", expand=True, pady=10)
+        self.history_panel = history.master
         history_search = ttk.Frame(history)
         history_search.pack(fill="x", pady=(0, 8))
         ttk.Label(history_search, text="股票搜索").pack(side="left")
         self.history_search_var = tk.StringVar()
-        self.history_search_entry = ttk.Entry(history_search, textvariable=self.history_search_var, width=28)
+        self.history_search_entry = kit.CTkEntry(history_search, textvariable=self.history_search_var, width=185)
         self.history_search_entry.pack(side="left", padx=8)
         self.history_search_entry.bind("<Return>", lambda _: self.apply_history_stock_filter())
         self.history_search_entry.bind("<Escape>", lambda _: self.clear_history_stock_filter())
-        self.history_search_button = ttk.Button(history_search, text="搜索", command=self.apply_history_stock_filter)
+        self.history_search_button = kit.PrimaryButton(history_search, "搜索", self.apply_history_stock_filter, width=72, height=34)
         self.history_search_button.pack(side="left")
-        self.history_search_clear = ttk.Button(history_search, text="清空", command=self.clear_history_stock_filter)
+        self.history_search_clear = kit.SecondaryButton(history_search, "清空", self.clear_history_stock_filter, width=72, height=34)
         self.history_search_clear.pack(side="left", padx=6)
-        ttk.Label(history_search, text="代码 / 名称 / 拼音首字母", foreground=MUTED).pack(side="left", padx=6)
-        filter_header = ttk.Frame(history)
+        ttk.Label(history_search, text="代码 / 名称 / 首字母", foreground=colors.MUTED).pack(side="left", padx=6)
+        self.history_filters = kit.Collapsible(history, collapsed_text="信号类型筛选", expanded_text="信号类型筛选",
+                                               button_height=28)
+        self.history_filters.button.configure(text_color=colors.TEXT)
+        self.history_filters.pack(fill="x", pady=(0, 8))
+        filter_header = ttk.Frame(self.history_filters.body, padding=(6, 0))
         filter_header.pack(fill="x")
-        ttk.Label(filter_header, text="信号类型筛选（勾选显示，仅影响本页列表）", foreground=REGULAR).pack(side="left")
+        self.history_filter_canvas, filter_body = self.build_scroll_page(
+            self.history_filters.body, height=102, padding=(6, 3))
+        ttk.Label(filter_header, text="勾选后在日志中显示", foreground=colors.MUTED).pack(side="left")
         self.history_all_var = tk.IntVar(value=0)
         self.history_all_check = self.checkbox(filter_header, "全选", self.history_all_var, self.toggle_all_history)
         self.history_all_check.configure(tristatevalue=-1)
         self.history_all_check.pack(side="left", padx=12)
-        self.history_filter_choices = ttk.Frame(history)
-        self.history_filter_choices.pack(fill="x", pady=(3, 8))
+        self.history_filter_choices = ttk.Frame(filter_body)
+        self.history_filter_choices.pack(fill="x")
         self.configure_check_grid(self.history_filter_choices)
         self.history_filter_vars, self.history_filter_checks = {}, {}
         for label in dict.fromkeys([*self.signal_labels().values(), "运行", *self.config["history_hidden_types"], *self.history_store.signal_types()]):
             self.add_history_filter(label)
-        self.history_more = ttk.Button(history, text="加载更早记录", command=self.load_more_history)
+        self.history_more = kit.SecondaryButton(history, "加载更早记录", self.load_more_history, width=118, height=34)
         self.history_more.pack(side="bottom", anchor="e", pady=(6, 0))
         self.history = BorderedTreeview(history, columns=("time", "stock", "signal", "detail"), show="headings", height=5)
         for key, title, width in (("time", "时间", 227), ("stock", "股票", 213), ("signal", "信号", 165), ("detail", "内容", 555)):
@@ -624,8 +539,122 @@ class App:
         self.history.bind("<Double-1>", self.show_record)
         self.history.bind("<<BorderedRowDoubleClick>>", self.show_record)
         self.history_search_trace = self.history_search_var.trace_add("write", self.schedule_history_stock_filter)
-        self.status_var = tk.StringVar(value="启动后自动盯盘；关闭窗口将停止监控，最小化可继续运行。")
-        ttk.Label(self.watch_tab, textvariable=self.status_var, foreground=REGULAR, wraplength=1020).pack(side="bottom", fill="x", padx=18, pady=(4, 0))
+
+    def build_scroll_page(self, page, *, height=276, padding=(0, 12), scrollbar_parent=None):
+        area = ttk.Frame(page, style="Page.TFrame")
+        area.pack(fill="both", expand=True)
+        canvas = tk.Canvas(area, highlightthickness=0, bg=colors.BG, height=height)
+        scrollbar = ttk.Scrollbar(scrollbar_parent or area, orient="vertical", command=canvas.yview)
+        if scrollbar_parent is None:
+            scrollbar.pack(side="right", fill="y")
+        else:
+            # The page scrollbar sits in the outer margin so the cards keep the header's width.
+            scrollbar.place(in_=area, relx=1, relheight=1)
+        canvas.pack(side="left", fill="both", expand=True)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        body = ttk.Frame(canvas, padding=padding, style="Page.TFrame")
+        window = canvas.create_window((0, 0), window=body, anchor="nw")
+        self.fit_scrolling_frame(canvas, window, body)
+        return canvas, body
+
+    def build_settings_page(self):
+        actions = ttk.Frame(self.settings_tab, padding=(0, 8), style="Page.TFrame")
+        actions.pack(side="bottom", fill="x")
+        kit.PrimaryButton(actions, "保存设置", self.save_settings, width=98, height=34).pack(side="left")
+        kit.SecondaryButton(actions, "测试弹窗", self.test_popup, width=98, height=34).pack(side="left", padx=6)
+        ttk.Label(self.settings_tab, textvariable=self.status_var, foreground=colors.REGULAR,
+                  wraplength=1020).pack(side="bottom", fill="x", pady=(4, 0))
+        self.settings_canvas, body = self.build_scroll_page(self.settings_tab, scrollbar_parent=self.tabs)
+        appearance = kit.Card(body)
+        appearance.pack(fill="x", pady=(0, 12))
+        kit.Label(appearance, "界面主题", text_color=colors.TEXT).pack(side="left", padx=16, pady=10)
+        self.skin_var = tk.StringVar(value=SKIN_LABELS[self.config["ui_skin"]])
+        self.skin_select = ThemedOptionMenu(appearance, variable=self.skin_var, width=96,
+                                            values=list(SKIN_LABELS.values()), command=self.change_skin)
+        self.skin_select.pack(side="left", pady=10)
+        tag_settings = card_content(body, "标签设置", pady=(0, 12))
+        self.tag_editor = TagEditor(tag_settings, self.config["tags"], DEFAULT_TAGS, self.add_tag, self.remove_tag)
+        self.tag_editor.pack(fill="x")
+        settings = card_content(body, "提醒设置")
+        options = ttk.Frame(settings)
+        options.pack(fill="x", pady=(7, 0))
+        switches = ttk.Frame(options)
+        speech_controls = ttk.Frame(options)
+        ttk.Label(switches, text="提醒方式").pack(side="left", padx=(0, 8))
+        self.sound_var = tk.BooleanVar(value=self.config["sound"])
+        self.native_var = tk.BooleanVar(value=self.config["native"])
+        self.sound_check = self.checkbox(switches, "提示音", self.sound_var)
+        self.sound_check.pack(side="left", padx=(0, 12))
+        self.native_check = self.checkbox(switches, "系统通知", self.native_var)
+        self.native_check.pack(side="left", padx=(0, 12))
+        self.speech_var = tk.BooleanVar(value=self.config["speech"])
+        self.speech_check = self.checkbox(switches, "语音播报", self.speech_var)
+        self.speech_check.pack(side="left", padx=(0, 12))
+        ttk.Label(speech_controls, text="语音音量").pack(side="left", padx=(0, 5))
+        self.speech_volume_var = tk.StringVar(value=f'{self.config["speech_volume"]}%')
+        volume = ThemedOptionMenu(speech_controls, variable=self.speech_volume_var, width=98, height=32,
+                                  values=[f"{value}%" for value in range(0, 101, 5)],
+                                  command=self.apply_speech_settings)
+        volume.pack(side="left", padx=(0, 14))
+        ttk.Label(speech_controls, text="倍速").pack(side="left", padx=(0, 5))
+        self.speech_speed_var = tk.StringVar(value=f'{self.config["speech_speed"]} 倍')
+        speed = ThemedOptionMenu(speech_controls, variable=self.speech_speed_var, width=92, height=32,
+                                 values=[f"{value} 倍" for value in SPEECH_RATES],
+                                 command=self.apply_speech_settings)
+        speed.pack(side="left")
+        self.place_control_groups(options, switches, speech_controls)
+        controls = ttk.Frame(settings)
+        controls.pack(fill="x", pady=(10, 5))
+        timing = ttk.Frame(controls)
+        placement = ttk.Frame(controls)
+        self.setting_vars = {}
+        for field, label, width in (("interval", "轮询秒", 5), ("cooldown", "同类提醒间隔秒", 6),
+                                    ("tolerance", "接近价位阈值 %", 5), ("duration", "弹窗秒", 5)):
+            ttk.Label(timing, text=label).pack(side="left", padx=(0, 5))
+            var = tk.StringVar(value=str(self.config[field]))
+            self.setting_vars[field] = var
+            widget = (ttk.Spinbox(timing, textvariable=var, width=width, from_=1, to=3600)
+                      if field == "interval" else kit.CTkEntry(timing, textvariable=var, width=10 * width + 14, height=32))
+            widget.pack(side="left", padx=(0, 14))
+        ttk.Label(placement, text="弹窗位置").pack(side="left", padx=(0, 5))
+        self.popup_position_var = tk.StringVar(value=self.config["popup_position"])
+        self.popup_position_select = ThemedOptionMenu(
+            placement, variable=self.popup_position_var, width=106, height=32,
+            values=POPUP_POSITIONS, command=self.apply_popup_position)
+        self.popup_position_select.pack(side="left", padx=(0, 14))
+        ttk.Label(placement, text="弹窗显示器").pack(side="left", padx=(0, 5))
+        self.popup_monitor_select = ttk.Combobox(placement, width=10, state="readonly",
+                                                 postcommand=self.refresh_popup_monitors)
+        self.popup_monitor_select.pack(side="left")
+        self.popup_monitor_select.bind("<<ComboboxSelected>>", self.apply_popup_monitor)
+        self.refresh_popup_monitors()
+        self.place_control_groups(controls, timing, placement)
+        self.startup_var = tk.BooleanVar(value=False)
+        if os.name == "nt":
+            try:
+                self.startup_var.set(startup_enabled())
+            except OSError as error:
+                self.startup_errors.append(f"读取开机启动设置失败：{error}")
+            self.checkbox(settings, "开机自动启动", self.startup_var, self.apply_startup_setting).pack(
+                anchor="w", pady=(5, 0))
+        ttk.Label(settings, text="按已完成分钟计算；首次启动不补弹历史。‘压’表示进入阻力附近，默认距离 ≤ 0.3%。",
+                  foreground=colors.MUTED).pack(anchor="w", pady=(5, 0))
+        ttk.Label(settings, text="日线：按当日不复权 K 线预警，每股每信号每天一次；盘中未收盘，信号可能变化。旧日线不弹窗。",
+                  foreground=colors.MUTED).pack(anchor="w")
+
+    @staticmethod
+    def place_control_groups(container, left, right):
+        left.grid(row=0, column=0, sticky="w")
+        right.grid(row=0, column=1, sticky="w")
+
+        def resize(event):
+            inline = event.width >= left.winfo_reqwidth() + right.winfo_reqwidth()
+            row = 0 if inline else 1
+            if right.grid_info()["row"] != row:
+                right.grid_configure(row=row, column=1 if inline else 0,
+                                     columnspan=1 if inline else 2, pady=0 if inline else (6, 0))
+
+        container.bind("<Configure>", resize)
 
     def hold_resize(self):
         if self.resize_redraw and self.resize_redraw.dragging():
@@ -685,25 +714,6 @@ class App:
         saved = {"width": width, "height": height, "maximized": self.window_maximized}
         if saved != self.config["window_size"]:
             self.config["window_size"] = saved
-            self.persist()
-
-    def begin_stock_resize(self, event):
-        self.stock_height_drag = (event.y_root, int(self.stocks.cget("height")))
-
-    def resize_stock_height(self, event):
-        if self.stock_height_drag is None:
-            return
-        start_y, start_rows = self.stock_height_drag
-        row_height = int(ttk.Style(self.root).lookup(self.stocks.cget("style"), "rowheight"))
-        rows = max(3, min(60, round(start_rows + (event.y_root - start_y) / row_height)))
-        self.stocks.configure(height=rows)
-
-    def save_stock_height(self, event):
-        self.resize_stock_height(event)
-        self.stock_height_drag = None
-        rows = int(self.stocks.cget("height"))
-        if rows != self.config["stock_rows"]:
-            self.config["stock_rows"] = rows
             self.persist()
 
     def begin_stock_width_resize(self, event):
@@ -852,27 +862,34 @@ class App:
         return next(formula.name for formula in self.imports if key in formula.labels)
 
     def build_signal_table(self):
-        toolbar = ttk.Frame(self.signals_tab, padding=(12, 8))
+        toolbar = ttk.Frame(self.signals_tab, padding=(0, 8), style="Page.TFrame")
         toolbar.pack(fill="x")
         self.signal_all_var = tk.IntVar(value=0)
         self.signal_all_check = self.checkbox(toolbar, "全选", self.signal_all_var, self.toggle_all_signals)
         self.signal_all_check.configure(tristatevalue=-1)
         self.signal_all_check.pack(side="left")
-        imports = ttk.Frame(toolbar)
+        imports = ttk.Frame(toolbar, style="Page.TFrame")
         imports.pack(side="right")
         for label, period in (("导入日线", "daily"), ("导入分时", "minute")):
-            ttk.Button(imports, text=label, command=lambda period=period: self.import_signal_file(period)).pack(
+            kit.SecondaryButton(imports, label, lambda period=period: self.import_signal_file(period), width=90, height=34).pack(
                 side="left", padx=(6, 0))
-        self.board_import_button = ttk.Button(imports, text="导入抓板信号", command=self.import_board_signals)
+        self.board_import_button = kit.SecondaryButton(imports, "导入抓板信号", self.import_board_signals, width=114, height=34)
         self.board_import_button.pack(side="left", padx=(6, 0))
-        area = ttk.Frame(self.signals_tab, padding=(12, 0, 12, 10))
-        area.pack(fill="both", expand=True)
+        area = card_content(self.signals_tab, "", fill="both", expand=True, pady=(0, 10))
         self.signal_table = SignalTable(area, self.toggle_signal, self.choose_signal_tag,
                                         self.edit_signal_alias, self.delete_imported_signal)
         scrollbar = ttk.Scrollbar(area, orient="vertical", command=self.signal_table.yview)
         scrollbar.pack(side="right", fill="y")
+        horizontal = ttk.Scrollbar(area, orient="horizontal", command=self.signal_table.xview)
+        horizontal.pack(side="bottom", fill="x")
         self.signal_table.pack(side="left", fill="both", expand=True)
-        self.signal_table.configure(yscrollcommand=scrollbar.set)
+
+        def sync_scroll(bar, first, last):
+            bar.set(first, last)
+            self.signal_table.close_tag_on_scroll()
+
+        self.signal_table.configure(yscrollcommand=lambda *args: sync_scroll(scrollbar, *args),
+                                    xscrollcommand=lambda *args: sync_scroll(horizontal, *args))
         self.refresh_signal_table()
 
     def refresh_signal_table(self):
@@ -1047,10 +1064,11 @@ class App:
         if self.persist():
             self.status_var.set("语音音量和倍速已保存并生效。")
 
-    def apply_popup_position(self, _event):
-        self.config["popup_position"] = self.popup_position_var.get()
-        if self.persist():
+    def apply_popup_position(self, position):
+        if self.save_updates(popup_position=position):
             self.status_var.set("弹窗位置已保存并生效。")
+        else:
+            self.popup_position_var.set(self.config["popup_position"])
 
     def refresh_popup_monitors(self):
         selected = self.config["popup_monitor"]
@@ -1070,6 +1088,25 @@ class App:
         else:
             self.refresh_popup_monitors()
 
+    def change_skin(self, label):
+        skin = next(value for value, name in SKIN_LABELS.items() if name == label)
+        previous = self.config["ui_skin"]
+        if skin == previous:
+            return
+        if not self.save_updates(ui_skin=skin):
+            self.skin_var.set(SKIN_LABELS[previous])
+            return
+        self.stocks.close_tag_dropdowns()
+        self.signal_table.close_tag_dropdown()
+        old_quote_colors = colors.DANGER, colors.SUCCESS
+        apply_theme(self.root, STOCK_ROW_HEIGHT, skin)
+        for popup in self.popups:
+            if popup.winfo_ismapped():
+                kit.set_titlebar_dark(popup, skin == "dark")
+        self.stocks.refresh_palette(old_quote_colors)
+        self.signal_table.refresh_palette()
+        self.status_var.set(f"已切换为{label}主题。")
+
     @staticmethod
     def sync_select_all(variable, choices):
         selected = sum(bool(value.get()) for value in choices.values())
@@ -1088,7 +1125,7 @@ class App:
         self.apply_history_filter()
 
     def schedule_stock_table(self, _event=None):
-        if self.stock_table_show_timer is None and not self.stock_table_panel.winfo_manager():
+        if self.stock_table_show_timer is None and not self.stocks.winfo_manager():
             # 先让 Tk 绘制页签和设置控件，再安排表格映射。
             self.stock_table_show_timer = self.root.after_idle(self.queue_stock_table)
 
@@ -1101,17 +1138,14 @@ class App:
             return
         if not self.stock_rows_ready:
             self.refresh_stocks()
-        self.stock_table_panel.pack(fill="both", expand=True)
-        self.stock_table_slot.pack_propagate(True)
+        self.stocks.pack(fill="both", expand=True)
 
     def hide_stock_table(self, _event=None):
+        self.stocks.close_tag_dropdowns()
         if self.stock_table_show_timer is not None:
             self.root.after_cancel(self.stock_table_show_timer)
             self.stock_table_show_timer = None
-        if self.stock_table_panel.winfo_manager():
-            self.stock_table_slot.configure(height=self.stock_table_slot.winfo_height())
-            self.stock_table_slot.pack_propagate(False)
-            self.stock_table_panel.pack_forget()
+        self.stocks.pack_forget()
 
     def refresh_stocks(self, *, changed_only=False):
         self.stock_rows_ready = True
@@ -1293,7 +1327,7 @@ class App:
         stock = next(s for s in self.config["stocks"] if s["code"] == selected[0])
         window = tk.Toplevel(self.root)
         window.title("编辑盯盘股票")
-        window.configure(bg=WHITE)
+        window.configure(bg=colors.SURFACE)
         window.transient(self.root)
         window.resizable(False, False)
         frame = ttk.Frame(window, padding=20)
@@ -1441,8 +1475,9 @@ class App:
             self.gate.baselines.clear()
             self.poll_cancel.set()
         self.running = True
-        self.run_label.configure(text="● 正在盯盘", fg=SUCCESS)
-        self.start_button.configure(text="停止盯盘", style="Danger.TButton", state="normal")
+        self.run_label.configure(text="● 正在盯盘", text_color=colors.SUCCESS)
+        self.start_button.configure(text="停止盯盘", fg_color=tokens.COLOR_DANGER_SOFT, text_color=colors.DANGER,
+                                    hover_color=tokens.COLOR_DANGER_SOFT_HOVER, state="normal")
         self.status_var.set("正在获取行情；分时首次建立基线，日线检查当日信号。")
         self.log("运行", "", "", "已开始盯盘：公开行情，多线程获取")
         # 启动先获取一轮，后续定时轮询再按休市时段暂停。
@@ -1460,8 +1495,9 @@ class App:
         if self.timer:
             self.root.after_cancel(self.timer)
             self.timer = None
-        self.run_label.configure(text="● 已停止", fg=WARNING)
-        self.start_button.configure(text="开始盯盘", style="Accent.TButton", state="normal")
+        self.run_label.configure(text="● 已停止", text_color=colors.WARNING)
+        self.start_button.configure(text="开始盯盘", fg_color=colors.PRIMARY, text_color=tokens.COLOR_ACCENT_TEXT,
+                                    hover_color=tokens.COLOR_ACCENT_HOVER, state="normal")
         self.status_var.set("已停止盯盘。")
         self.log("运行", "", "", "已停止盯盘")
 
@@ -2067,14 +2103,20 @@ class App:
     def show_signal_popup(self, popup, title, rows, lines):
         popup.withdraw()
         popup.title("A 股盯盘信号")
+
+        def paint_titlebar(event):
+            if event.widget is popup:
+                kit.set_titlebar_dark(popup, self.config["ui_skin"] == "dark")
+
+        popup.bind("<Map>", paint_titlebar, add="+")
         popup.attributes("-topmost", True)
-        popup.configure(bg=WHITE, highlightbackground=LINE, highlightthickness=1)
+        popup.configure(bg=colors.SURFACE, highlightbackground=colors.LINE, highlightthickness=1)
         popup.minsize(300, 150)
-        tk.Frame(popup, bg=PRIMARY, height=3).pack(fill="x")
+        tk.Frame(popup, bg=colors.PRIMARY, height=3).pack(fill="x")
         heading = tk.Label(popup, text=title, font=("Microsoft YaHei UI", 13, "bold"),
-                           bg=WHITE, fg=TEXT, anchor="w", padx=18, pady=14)
+                           bg=colors.SURFACE, fg=colors.TEXT, anchor="w", padx=18, pady=14)
         heading.pack(fill="x")
-        tk.Frame(popup, bg=LINE, height=1).pack(fill="x", padx=18)
+        tk.Frame(popup, bg=colors.LINE, height=1).pack(fill="x", padx=18)
         summary = f"另有 {len(lines) - 5} 条，详见主窗口记录。" if len(lines) > 5 else ""
         sample = "\n\n".join(lines[:5] + ([summary] if summary else []))
         measurement = tk.Label(popup, text=sample, font=("Microsoft YaHei UI", 10),
@@ -2083,7 +2125,7 @@ class App:
         def dismiss():
             self.dismiss_popup(popup)
 
-        button = ttk.Button(popup, text="知道了", command=dismiss, style="Accent.TButton")
+        button = kit.PrimaryButton(popup, "知道了", dismiss, width=100, height=34)
         button.pack(side="bottom", anchor="e", padx=16, pady=(0, 14))
         popup.protocol("WM_DELETE_WINDOW", dismiss)
         width = round(450 * 1.15)
@@ -2096,17 +2138,17 @@ class App:
                 type(saved.get("height")) is int and saved["width"] >= 300 and saved["height"] >= 150):
             width, height = saved["width"], saved["height"]
 
-        body = tk.Frame(popup, bg=WHITE)
+        body = tk.Frame(popup, bg=colors.SURFACE)
         body.pack(fill="both", expand=True, padx=16, pady=(10, 8))
         scrollbar = ttk.Scrollbar(body, orient="vertical")
-        content = tk.Text(body, wrap="word", background=WHITE, foreground=REGULAR,
+        content = tk.Text(body, wrap="word", background=colors.SURFACE, foreground=colors.REGULAR,
                           font=("Microsoft YaHei UI", 10), relief="flat", highlightthickness=0,
                           cursor="arrow", takefocus=False, yscrollcommand=scrollbar.set)
         scrollbar.configure(command=content.yview)
         scrollbar.pack(side="right", fill="y")
         content.pack(side="left", fill="both", expand=True)
-        content.tag_configure("up", foreground="#d93025")
-        content.tag_configure("down", foreground="#008542")
+        content.tag_configure("up", foreground=colors.DANGER)
+        content.tag_configure("down", foreground=colors.SUCCESS)
         for name, signal, change, tag, detail in rows[:5]:
             content.insert("end", name, tag)
             content.insert("end", f" · {signal}  ")
@@ -2125,12 +2167,14 @@ class App:
         if monitor is not None:
             left, top, right, bottom = monitor.work_area
         width, height = min(width, right - left - 36), min(height, bottom - top - 36)
-        x = left + 18 if self.config["popup_position"] == "左下角" else right - width - 18
-        # 根据仍在显示的窗口找空位。底部空出来后，新弹窗直接使用底部。
+        position = self.config["popup_position"]
+        x = left + 18 if position.startswith("左") else right - width - 18
+        from_top = "上" in position
+        # 总是从选中的角寻找第一个空位。
         while True:
             occupied = [(item.winfo_x(), item.winfo_y(), item.winfo_width(), item.winfo_height())
                         if item.winfo_viewable() else item._initial_bounds for item in self.popups]
-            y = popup_y(x, width, height, top, bottom, occupied)
+            y = popup_y(x, width, height, top, bottom, occupied, from_top=from_top)
             if y is not None and len(self.popups) < 3:
                 break
             self.dismiss_popup(self.popups[0])
@@ -2173,6 +2217,8 @@ class App:
     def hide_to_tray(self):
         if self.closing:
             return
+        self.stocks.close_tag_dropdowns()
+        self.signal_table.close_tag_dropdown()
         self.save_window_size()
         if os.name != "nt":
             self.root.iconify()
@@ -2251,9 +2297,9 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] in ("--radar", "--radar-self-test"):
         from radar import main as radar_main
         raise SystemExit(radar_main(sys.argv[1:]))
-    if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
+    if len(sys.argv) == 3 and sys.argv[1] in ("--self-test", "--self-test-startup"):
         from runtime_check import run_self_test
-        raise SystemExit(run_self_test(Path(sys.argv[2])))
+        raise SystemExit(run_self_test(Path(sys.argv[2]), startup_only=sys.argv[1] == "--self-test-startup"))
     if os.name == "nt":
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("AShareWatch.Desktop")
         try:
@@ -2279,7 +2325,7 @@ def main():
         install_crash_logging(DATA_DIR / "crashes")
     except OSError:
         pass
-    root = tk.Tk()
+    root = create_desktop_window()
     app = App(root)
 
     def callback_error(*args):

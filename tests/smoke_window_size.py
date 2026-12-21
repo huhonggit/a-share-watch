@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import App, DEFAULTS
+from app import App, DEFAULTS, create_desktop_window
 from engine import atomic_json
 from smoke_sources import pump
 from windows_shell import fit_initial_window
@@ -23,7 +23,7 @@ def saved(directory):
 def smoke():
     callback_errors = []
     def create_root():
-        root = tk.Tk()
+        root = create_desktop_window()
         root.report_callback_exception = lambda *error: callback_errors.append(error)
         return root
     with tempfile.TemporaryDirectory() as temporary:
@@ -33,7 +33,7 @@ def smoke():
         app = App(root, directory, auto_start=False)
         try:
             root.update()
-            target = (min(1120, root.maxsize()[0]), min(720, root.maxsize()[1]))
+            target = (min(1120, root.maxsize()[0]), min(max(720, root.minsize()[1] + 30), root.maxsize()[1]))
             root.geometry(f"{target[0]}x{target[1]}")
             expected = {"width": target[0], "height": target[1], "maximized": False}
             pump(root, lambda: app.config["window_size"] == expected)

@@ -215,7 +215,10 @@ def fit_initial_window(root, saved_size=None):
     saved_size = normalize_window_size(saved_size)
     width = saved_size["width"] if saved_size else round(old_width * 1.3)
     height = saved_size["height"] if saved_size else round(old_height * 1.3)
-    minimum_width, minimum_height = min(940, available_width), min(600, available_height)
+    # The fixed watch controls scale with DPI and need to leave room for the table.
+    window_scale = getattr(root, "_get_window_scaling", lambda: 1.0)()
+    minimum_width = min(940, available_width)
+    minimum_height = min(round(600 * max(1.0, window_scale)), available_height)
     width = max(minimum_width, min(width, available_width))
     height = max(minimum_height, min(height, available_height))
     root.maxsize(available_width, available_height)

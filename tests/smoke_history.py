@@ -52,7 +52,7 @@ def smoke():
             values = [app.history.item(row, "values") for row in app.history.get_children()]
             assert all(value[3] != "已过期" for value in values)
             assert sum(value[3] == "旧版历史信号" for value in values) == 1
-            assert not app.popups and app.tabs.select() == str(app.watch_tab), "恢复记录不应补弹或抢页签"
+            assert not app.popups and app.tabs.get() == "盯盘设置", "恢复记录不应补弹或抢页签"
             app.log("行情错误", "sz000628", "", "断线运行日志")
             expired = app.history_store.append("运行", "", "", "运行中到期", now=now - timedelta(hours=73))
             app.render_record(expired)
@@ -84,7 +84,7 @@ def smoke():
             assert sum(value[3] == "旧版历史信号" for value in values) == 1
             assert len([value for value in values if value[3].startswith("运行记录-")]) == 1200
             assert not app.popups and not app.running
-            assert app.tabs.select() == str(app.watch_tab)
+            assert app.tabs.get() == "盯盘设置"
             for check in app.history_filter_checks.values():
                 if check.getvar(check.cget("variable")):
                     check.invoke()

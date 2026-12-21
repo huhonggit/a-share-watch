@@ -47,6 +47,8 @@ def main():
                "--noupx", "--name", "A股盯盘", "--distpath", str(release),
                "--icon", str(root / "resources" / "app.ico"),
                "--workpath", str(root / ".build" / "pyinstaller"), "--specpath", str(root / ".build"),
+               # ctk-kit's compiled glass module imports Pillow modules that static analysis misses.
+               "--collect-all", "ctk_kit", "--collect-submodules", "PIL", "--hidden-import", "darkdetect",
                "--add-data", f"{root / 'resources'}:resources", str(root / "app.py")]
     if args.cpu_affinity is not None:
         work_dir = root / ".build"

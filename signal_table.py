@@ -3,7 +3,7 @@ import tkinter as tk
 from dataclasses import dataclass
 from tkinter import font, ttk
 
-from ui_theme import BORDER, DANGER, FONT, MUTED, PRIMARY, REGULAR, WHITE, ElementCheckbutton, checkbox_images
+from ui_theme import colors, FONT, ElementCheckbutton, TagCombobox, checkbox_images
 
 
 @dataclass
@@ -19,7 +19,7 @@ class SignalTable(tk.Canvas):
     headings = ("信号", "别名", "信号标签", "周期", "来源 TXT", "操作")
 
     def __init__(self, parent, toggle, choose_tag, edit_alias, delete_signal):
-        super().__init__(parent, bg=WHITE, highlightthickness=0, takefocus=True)
+        super().__init__(parent, bg=colors.SURFACE, highlightthickness=0, takefocus=True)
         self.rows = {}
         self.enabled, self.tags, self.options = {}, {}, ()
         self.toggle, self.choose_tag = toggle, choose_tag
@@ -27,11 +27,12 @@ class SignalTable(tk.Canvas):
         self.text_font = font.Font(root=self, font=FONT)
         self.check_images = checkbox_images(self._root(), with_text=True)
         label = ttk.Label(self, text="信号")
-        self.tag_select = ttk.Combobox(self, width=10, style="Tag.TCombobox", state="readonly", takefocus=False)
+        self.tag_select = TagCombobox(self, width=10, takefocus=False)
         self.tag_select.bind("<<ComboboxSelected>>", self._tag_selected)
         self.tag_key = None
         self.tag_popdown = None
         self.tag_close_timer = None
+        self.tag_scroll_offset = None
         button = ttk.Button(self, text="编辑别名", style="Compact.Accent.TButton", width=7)
         check = ElementCheckbutton(self, text="信号", variable=tk.BooleanVar(master=self), command=lambda: None)
         self.header_height = label.winfo_reqheight() + 12
@@ -46,6 +47,7 @@ class SignalTable(tk.Canvas):
         self.pressed = None
         self.redraw_timer = None
         self.drawn_width = None
+        self.content_width = 0
         self._last_cursor = ""
         self.bind("<Configure>", self._resize)
         self.bind("<Destroy>", self._destroy)
@@ -54,7 +56,7 @@ class SignalTable(tk.Canvas):
         self.bind("<Motion>", self._motion)
         self.bind("<FocusIn>", self._focus_marker)
         self.bind("<FocusOut>", self._focus_marker)
-        self.bind("<Unmap>", self._hide_tag_select)
+        self.bind("<Unmap>", self.close_tag_dropdown)
         self.bind("<Tab>", lambda _: self._move(1))
         self.bind("<Shift-Tab>", lambda _: self._move(-1))
         self.bind("<ISO_Left_Tab>", lambda _: self._move(-1))
@@ -63,12 +65,13 @@ class SignalTable(tk.Canvas):
         self.bind("<MouseWheel>", lambda event: self.yview_scroll(-int(event.delta / 120), "units"))
 
     def set_rows(self, rows, enabled, tags, options):
-        self._hide_tag_select()
+        self.close_tag_dropdown()
         self.rows, self.enabled, self.tags, self.options = rows, enabled, tags, options
         self.redraw()
 
     def _resize(self, event):
         if event.width != self.drawn_width:
+            self.close_tag_dropdown()
             if self.redraw_timer is not None:
                 self.after_cancel(self.redraw_timer)
             self._draw()
@@ -76,6 +79,10 @@ class SignalTable(tk.Canvas):
     def redraw(self):
         if self.redraw_timer is None:
             self.redraw_timer = self.after_idle(self._draw)
+
+    def refresh_palette(self):
+        self.check_images = checkbox_images(self._root(), with_text=True)
+        self.redraw()
 
     def _destroy(self, event):
         if event.widget is self:
@@ -99,12 +106,12 @@ class SignalTable(tk.Canvas):
         for column_width in widths:
             starts.append(left)
             left += column_width
-        return starts
+        return starts, left - 10
 
     def _draw(self):
         self.redraw_timer = None
         self.drawn_width = self.winfo_width()
-        starts = self._columns(self.drawn_width)
+        starts, self.content_width = self._columns(self.drawn_width)
         self.delete("all")
         self.actions.clear()
         self.action_rows.clear()
@@ -114,7 +121,7 @@ class SignalTable(tk.Canvas):
         for index, (key, row) in enumerate(self.rows.items()):
             center = self.header_height + (index + .5) * self.row_height
             enabled = self.enabled[key].get()
-            color = PRIMARY if enabled else REGULAR
+            color = colors.TEXT if enabled else colors.REGULAR
             icon = self.check_images["on" if enabled else "off"]
             self.action_rows.append([])
             self.create_image(starts[0], center, anchor="w", image=icon, tags=(f"check-icon:{key}",))
@@ -124,17 +131,17 @@ class SignalTable(tk.Canvas):
             for column, value in ((1, row.alias), (3, row.period), (4, row.source)):
                 self._text(starts[column], center, value, color)
             x, y, right, bottom = self._action(key, "tag", starts[2], center, self.tag_width, self.tag_height)
-            self.create_rectangle(x, y, right - 1, bottom - 1, fill=WHITE, outline=BORDER)
+            self.create_rectangle(x, y, right - 1, bottom - 1, fill=colors.INPUT, outline=colors.BORDER)
             tag = self.tags[key].get()
             self._text(x + 8, center, tag_labels.get(tag, tag))
-            self.create_polygon(right - 13, center - 2, right - 5, center - 2, right - 9, center + 2, fill=MUTED)
-            self._button(key, "alias", starts[5], center, "编辑别名", PRIMARY)
+            self.create_polygon(right - 13, center - 2, right - 5, center - 2, right - 9, center + 2, fill=colors.MUTED)
+            self._button(key, "alias", starts[5], center, "编辑别名", colors.PRIMARY)
             end = starts[5] + self.button_width + 6
             if row.imported:
-                self._button(key, "delete", end, center, "删除", DANGER)
+                self._button(key, "delete", end, center, "删除", colors.DANGER)
             else:
                 self._text(end, center, "内置", color)
-        self.configure(scrollregion=(0, 0, self.drawn_width, self.header_height + len(self.rows) * self.row_height))
+        self.configure(scrollregion=(0, 0, self.content_width, self.header_height + len(self.rows) * self.row_height))
         self._focus_marker()
 
     def _tag_label(self, tag):
@@ -146,7 +153,7 @@ class SignalTable(tk.Canvas):
                 return tag[:end - 1] + "…"
         return tag[:-1] + "…"
 
-    def _text(self, x, y, text, color=REGULAR, anchor="w", tags=()):
+    def _text(self, x, y, text, color=colors.REGULAR, anchor="w", tags=()):
         self.create_text(x, y, text=text, fill=color, font=self.text_font, anchor=anchor, tags=tags)
 
     def _action(self, key, action, x, center, width, height):
@@ -161,7 +168,7 @@ class SignalTable(tk.Canvas):
         self.create_polygon(l, t + radius, l + radius, t, r - radius, t, r, t + radius,
                             r, b - radius, r - radius, b, l + radius, b, l, b - radius,
                             fill=color, smooth=True)
-        self._text((l + r) / 2, center, label, WHITE, anchor="center")
+        self._text((l + r) / 2, center, label, colors.ON_ACCENT, anchor="center")
 
     def _hit(self, event):
         x, y = self.canvasx(event.x), self.canvasy(event.y)
@@ -197,7 +204,7 @@ class SignalTable(tk.Canvas):
             return
         if self.active not in self.actions:
             self.active = next(iter(self.actions))
-        self.create_rectangle(*self.actions[self.active], outline=PRIMARY, dash=(2, 2), tags="key-focus")
+        self.create_rectangle(*self.actions[self.active], outline=colors.PRIMARY, dash=(2, 2), tags="key-focus")
 
     def _move(self, direction):
         actions = list(self.actions)
@@ -208,7 +215,13 @@ class SignalTable(tk.Canvas):
             self.active = None
             return
         self.active = actions[index]
-        _, top, _, bottom = self.actions[self.active]
+        left, top, right, bottom = self.actions[self.active]
+        width = self.winfo_width()
+        horizontal = self.canvasx(0)
+        if left < horizontal:
+            self.xview_moveto(left / self.content_width)
+        elif right > horizontal + width:
+            self.xview_moveto((right - width) / self.content_width)
         height = self.winfo_height()
         offset = self.canvasy(0)
         total = self.header_height + len(self.rows) * self.row_height
@@ -238,13 +251,21 @@ class SignalTable(tk.Canvas):
         self.tag_select.configure(values=self.options)
         self.tag_select.set(self.tags[key].get())
         left, top, _, _ = self.actions[key, "tag"]
-        self.tag_select.place(x=int(left), y=int(top - self.canvasy(0)))
+        offset_x, offset_y = self.canvasx(0), self.canvasy(0)
+        self.tag_scroll_offset = (offset_x, offset_y)
+        self.tag_select.place(x=int(left - offset_x), y=int(top - offset_y))
         self.tk.call("ttk::combobox::Post", self.tag_select)
+        if self.tag_key != key:
+            self.tag_select.close_dropdown()
+
+    def close_tag_on_scroll(self):
+        if self.tag_key is not None and self.tag_scroll_offset != (self.canvasx(0), self.canvasy(0)):
+            self.close_tag_dropdown()
 
     def _tag_selected(self, _event):
         if self.tag_key is not None:
             self.choose_tag(self.tag_key, self.tag_select.get())
-        self._hide_tag_select()
+        self.close_tag_dropdown()
 
     def _tag_popdown_closed(self):
         # Tk 通过事件队列提交选择，等选择事件处理后再回收编辑控件。
@@ -254,13 +275,14 @@ class SignalTable(tk.Canvas):
     def _finish_tag_edit(self):
         self.tag_close_timer = None
         if self.tag_key is not None and not self.tk.getboolean(self.tk.call("winfo", "ismapped", self.tag_popdown)):
-            self._hide_tag_select()
+            self.close_tag_dropdown()
 
-    def _hide_tag_select(self, _event=None):
+    def close_tag_dropdown(self, _event=None):
         if self.tag_key is not None:
             self.tag_key = None
-            restore_focus = str(self.tk.call("focus")) == str(self.tag_select)
-            self.tk.call("ttk::combobox::Unpost", self.tag_select)
+            focused = str(self.tk.call("focus"))
+            restore_focus = focused == str(self.tag_select) or focused.startswith(f"{self.tag_popdown}.")
+            self.tag_select.close_dropdown()
             self.tag_select.place_forget()
-            if restore_focus and self.winfo_ismapped():
+            if restore_focus and self.winfo_viewable():
                 self.focus_set()

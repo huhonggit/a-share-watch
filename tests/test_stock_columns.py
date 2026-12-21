@@ -7,14 +7,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import normalize_stock_widths
 from engine import optional_price
 from test_engine import sample
+from ui_theme import colors
 from stock_table import quote_color
 
 
 class StockColumnsTests(unittest.TestCase):
     def test_quote_colors_compare_actual_prices_including_unchanged(self):
-        self.assertEqual(quote_color(10.0001, 10), "#d93025")
-        self.assertEqual(quote_color(9, 10), "#008542")
-        self.assertEqual(quote_color(10, 10), "#008542")
+        self.assertEqual(quote_color(10.0001, 10), colors.DANGER)
+        self.assertEqual(quote_color(9, 10), colors.SUCCESS)
+        self.assertEqual(quote_color(10, 10), colors.SUCCESS)
         for invalid in (0, -1, math.nan, math.inf, None, True):
             self.assertIsNone(quote_color(10, invalid))
             self.assertIsNone(quote_color(invalid, 10))

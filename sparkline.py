@@ -39,7 +39,7 @@ def make_series(closes, minutes):
     return tuple(groups)
 
 
-def geometry(series, previous, width, height):
+def geometry(series, previous, width, height, *, colors=("#d93025", "#008542", "#1765b5")):
     """纵坐标按分时最高／最低价缩放；昨收只用于着色及范围内的参考线。"""
     prices = [price for group in series for _, price in group]
     if not prices:
@@ -56,8 +56,10 @@ def geometry(series, previous, width, height):
     def point(fraction, price):
         return left + fraction * plot_width, top + (high - price) / (high - low) * plot_height
 
+    up, down, neutral = colors
+
     def color(price):
-        return ("#d93025" if price > previous else "#008542") if has_previous else "#1765b5"
+        return (up if price > previous else down) if has_previous else neutral
 
     strokes = []
     for group in series:
