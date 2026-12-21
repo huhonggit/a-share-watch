@@ -3,6 +3,7 @@ package com.asharewatch.mobile;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
@@ -19,7 +20,9 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
@@ -247,6 +250,8 @@ public final class MainActivity extends Activity implements WatchModel.Observer 
         switchSetting(alerts, "notifications", "系统通知");
         switchSetting(alerts, "sound", "通知提示音");
         switchSetting(alerts, "speech", "语音播报");
+        labelIn(alerts, "熄屏后继续盯盘，请在电池设置中将 A 股盯盘设为不受优化限制。", 13, MUTED, false);
+        alerts.addView(action("熄屏盯盘 · 电池设置", false, this::openBatterySettings), spacedRow());
         alerts.addView(action("测试提醒", false, () -> {
             if (canAskNotifications()) requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATIONS);
             JSONArray sample = new JSONArray().put(object("name", "示例股票", "label", "测试提醒",
@@ -725,9 +730,22 @@ public final class MainActivity extends Activity implements WatchModel.Observer 
     }
 
     private boolean requireStocks() {
-        for (JSONObject stock : rows(arr(model.config, "stocks"))) if (stock.optBoolean("enabled")) return true;
+        if (model.hasEnabledStocks()) return true;
         toast("请先添加并启用股票");
         return false;
+    }
+
+    private void openBatterySettings() {
+        if (getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName())) {
+            toast("A 股盯盘已允许在熄屏时继续运行");
+            return;
+        }
+        try {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        } catch (ActivityNotFoundException ignored) {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:" + getPackageName())));
+        }
     }
 
     private void toggleMonitoring() {

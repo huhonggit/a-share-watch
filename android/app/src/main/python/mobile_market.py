@@ -1,5 +1,5 @@
 """Android bridge for the shared stock catalog, market data, and signal engine."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict
 from datetime import timedelta
 from functools import lru_cache
@@ -51,8 +51,12 @@ class Market:
         self.catalog = StockSearch(Path(files_dir) / "catalog.json",
                                    catalog_path=self.resources / "stock_catalog.json")
 
-    def request(self, operation, raw):
+    def request(self, operation, raw, updates=None):
         options = json.loads(raw)
+        if operation == "poll":
+            emit = None if updates is None else lambda update: updates.accept(
+                json.dumps(update, ensure_ascii=False, allow_nan=False))
+            return json.dumps(self.poll(options, emit), ensure_ascii=False, allow_nan=False)
         handler = {
             "signals": self.signals,
             "search": self.search,
@@ -60,7 +64,6 @@ class Market:
             "watchlist": self.watchlist,
             "formula": self.import_formula,
             "remove_signal": self.remove_signal,
-            "poll": self.poll,
             "radar": self.radar,
         }[operation]
         return json.dumps(handler(options), ensure_ascii=False, allow_nan=False)
@@ -133,11 +136,13 @@ class Market:
         return {"time": payload.get("Time", ""), "dates": payload.get("OnTimeList") or [],
                 "total": payload.get("BuyIn"), "rows": payload.get("List") or []}
 
-    def poll(self, options):
+    def poll(self, options, emit=None):
         now = china_now()
         resume = next_poll_open(now)
+        resume_at = 0 if resume is None else int(resume.timestamp() * 1000)
         if resume and not options["manual"]:
             return {"status": f"休市 · {resume:%m月%d日 %H:%M} 恢复（北京时间）",
+                    "resume_at": resume_at,
                     "delay": max(1, math.ceil((resume - now).total_seconds()))}
         settings = options["settings"]
         imports = self.imports(settings["imports"])
@@ -150,7 +155,7 @@ class Market:
         baselines = {key for key in options["baselines"] if key in state}
         stocks = [stock for stock in settings["stocks"] if stock["enabled"]]
         if not stocks:
-            return {"status": "没有启用的股票", "delay": 60}
+            return {"status": "没有启用的股票", "delay": 60, "resume_at": resume_at}
         jobs = []
         for index, stock in enumerate(stocks):
             signals = frozenset(key for key in enabled if tags.get(key, ORDINARY) == stock["tag"])
@@ -196,25 +201,34 @@ class Market:
                 field = "daily" if period == "daily" else "status"
                 return index, {field: f"获取失败 · {error}"}, None
 
-        with ThreadPoolExecutor(max_workers=min(8, max(1, len(jobs)))) as pool:
-            for index, quote, result in pool.map(read, jobs):
-                quotes[index].update(quote)
-                if result is None:
-                    continue
-                # Commit after all worker reads so each job sees one immutable round.
-                events.append((index, result))
-        alerts = []
-        for index, result in events:
-            state.update(result.state)
-            baselines.update(result.baselines)
-            quote = quotes[index]
+        def notices(quote, result):
             quote_date = quote.get("time", "")[:8]
             for event in result.events:
                 key = event["signal"]
                 event_date = event["time"][:10].replace("-", "")
                 change = quote.get("change") if quote_date == event_date else None
-                alerts.append({field: event[field] for field in ("code", "detail", "time", "name")} |
-                              {"label": aliases.get(key, labels.get(key, key)), "signal": key,
-                               "change_percent": event.get("change_percent") if change is None else change})
+                yield {field: event[field] for field in ("code", "detail", "time", "name")} | {
+                    "label": aliases.get(key, labels.get(key, key)), "signal": key,
+                    "change_percent": event.get("change_percent") if change is None else change}
+
+        with ThreadPoolExecutor(max_workers=min(8, len(jobs))) as pool:
+            futures = [pool.submit(read, job) for job in jobs]
+            for future in as_completed(futures):
+                index, quote, result = future.result()
+                quotes[index].update(quote)
+                if result is None:
+                    continue
+                if emit is not None and result.events:
+                    emit({"alerts": list(notices(quotes[index], result)), "state": result.state,
+                          "baselines": sorted(result.baselines)})
+                events.append((index, result))
+        alerts = []
+        for index, result in events:
+            # Keep the snapshot read by each worker immutable until the round finishes.
+            state.update(result.state)
+            baselines.update(result.baselines)
+            if emit is None:
+                alerts.extend(notices(quotes[index], result))
         return {"quotes": quotes, "alerts": alerts, "state": state, "baselines": sorted(baselines),
-                "status": f"{china_now():%H:%M:%S} · 已检查 {len(stocks)} 只", "delay": settings["interval"]}
+                "status": f"{china_now():%H:%M:%S} · 已检查 {len(stocks)} 只",
+                "delay": settings["interval"], "resume_at": resume_at}

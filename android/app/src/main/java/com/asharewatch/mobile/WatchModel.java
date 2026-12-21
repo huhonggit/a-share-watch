@@ -22,11 +22,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.concurrent.Executor;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 
-final class WatchModel {
+public final class WatchModel {
     static final String NORMAL = "普通", BOARD = "抓板";
     private static WatchModel instance;
     private static final long HISTORY_AGE = 72L * 60 * 60 * 1000;
@@ -39,9 +41,25 @@ final class WatchModel {
         void changed(JSONArray alerts);
     }
 
+    public static final class PollUpdates {
+        private final Consumer<JSONObject> consumer;
+
+        private PollUpdates(Consumer<JSONObject> consumer) {
+            this.consumer = consumer;
+        }
+
+        public void accept(String json) {
+            consumer.accept(parse(json));
+        }
+    }
+
     static synchronized WatchModel get(Context context) {
         if (instance == null) instance = new WatchModel(context.getApplicationContext());
         return instance;
+    }
+
+    static void resumeAtMarketOpen() {
+        if (instance != null && instance.running) instance.poll(false);
     }
 
     final Context app;
@@ -62,6 +80,7 @@ final class WatchModel {
     boolean ready, running, busy;
     String status = "正在载入行情引擎";
     long quoteRevision;
+    long marketResumeAt;
     private PyObject engine;
     private long revision;
 
@@ -116,16 +135,18 @@ final class WatchModel {
 
     void query(String operation, JSONObject payload, Callback callback) {
         Executor executor = operation.equals("search") ? catalogThread : operation.equals("radar") ? radarThread : commands;
-        invoke(executor, operation, payload, callback);
+        invoke(executor, operation, payload, null, callback);
     }
 
-    private void invoke(Executor executor, String operation, JSONObject payload, Callback callback) {
+    private void invoke(Executor executor, String operation, JSONObject payload, PollUpdates updates, Callback callback) {
         String request = payload.toString();
         executor.execute(() -> {
             JSONObject result = null;
             String error = null;
             try {
-                result = new JSONObject(engine().callAttr("request", operation, request).toString());
+                PyObject runtime = engine();
+                result = new JSONObject((updates == null ? runtime.callAttr("request", operation, request)
+                        : runtime.callAttr("request", operation, request, updates)).toString());
             } catch (Exception exception) {
                 Log.w("AShareWatch", operation, exception);
                 error = exception.getMessage();
@@ -160,6 +181,7 @@ final class WatchModel {
         running = true;
         revision++;
         baselines = new JSONArray();
+        marketResumeAt = 0;
         status = "正在启动盯盘";
         record("运行", "已开始盯盘");
         poll(true);
@@ -169,6 +191,7 @@ final class WatchModel {
         if (!running) return;
         running = false;
         revision++;
+        marketResumeAt = 0;
         handler.removeCallbacks(tick);
         status = "已停止";
         record("运行", "已停止盯盘");
@@ -185,10 +208,12 @@ final class WatchModel {
         notifyObservers(new JSONArray());
         JSONObject options = object("settings", config, "state", state, "baselines", baselines,
                 "alerts", running, "manual", manual);
-        invoke(marketThread, "poll", options, (response, error) -> {
+        PollUpdates updates = new PollUpdates(update -> handler.post(() -> {
+            if (running && requestRevision == revision) applyAlertUpdate(update);
+        }));
+        invoke(marketThread, "poll", options, updates, (response, error) -> {
             busy = false;
             int delay = config.optInt("interval", 3);
-            JSONArray alerts = new JSONArray();
             if (requestRevision != revision) {
                 delay = 0;
             } else if (error != null) {
@@ -200,29 +225,44 @@ final class WatchModel {
                 JSONObject nextState = response.optJSONObject("state");
                 if (nextState != null && running) {
                     baselines = arr(response, "baselines");
-                    alerts = arr(response, "alerts");
                     state = nextState;
-                    // Store the alert history and deduplication state together.
-                    if (alerts.length() > 0) {
-                        JSONArray combined = new JSONArray();
-                        for (JSONObject alert : rows(alerts)) {
-                            set(alert, "stamp", System.currentTimeMillis());
-                            combined.put(alert);
-                        }
-                        for (JSONObject record : rows(history)) combined.put(record);
-                        history = prune(combined);
-                    }
-                    prefs.edit().putString("state", state.toString()).putString("history", history.toString()).apply();
+                    prefs.edit().putString("state", state.toString()).apply();
                 }
                 status = response.optString("status");
+                marketResumeAt = response.optLong("resume_at");
                 delay = response.optInt("delay", delay);
             }
-            notifyObservers(alerts);
+            notifyObservers(new JSONArray());
             if (running) {
-                long remaining = Math.min(delay, 300) * 1000L - (SystemClock.elapsedRealtime() - started);
+                long untilOpen = marketResumeAt - System.currentTimeMillis();
+                long remaining = requestRevision == revision && untilOpen > 0 ? untilOpen
+                        : Math.min(delay, 300) * 1000L - (SystemClock.elapsedRealtime() - started);
                 handler.postDelayed(tick, Math.max(150, remaining));
             }
         });
+    }
+
+    private void applyAlertUpdate(JSONObject update) {
+        JSONArray alerts = arr(update, "alerts");
+        if (alerts.length() == 0) return;
+        JSONObject changes = obj(update, "state");
+        for (Iterator<String> keys = changes.keys(); keys.hasNext();) {
+            String key = keys.next();
+            set(state, key, changes.opt(key));
+        }
+        LinkedHashSet<String> initialized = new LinkedHashSet<>(strings(baselines));
+        initialized.addAll(strings(arr(update, "baselines")));
+        baselines = new JSONArray(initialized);
+        JSONArray combined = new JSONArray();
+        for (JSONObject alert : rows(alerts)) {
+            set(alert, "stamp", System.currentTimeMillis());
+            combined.put(alert);
+        }
+        for (JSONObject record : rows(history)) combined.put(record);
+        history = prune(combined);
+        // Record each alert with its deduplication state before posting the notification.
+        prefs.edit().putString("state", state.toString()).putString("history", history.toString()).apply();
+        notifyObservers(alerts);
     }
 
     void save() {
@@ -245,6 +285,13 @@ final class WatchModel {
         arr(config, "stocks").put(object("code", code, "name", candidate.optString("name"),
                 "note", "", "enabled", true, "tag", NORMAL));
         return true;
+    }
+
+    boolean hasEnabledStocks() {
+        for (JSONObject stock : rows(arr(config, "stocks"))) {
+            if (stock.optBoolean("enabled")) return true;
+        }
+        return false;
     }
 
     JSONObject findStock(String code) {
