@@ -389,6 +389,79 @@ class TagCombobox(ttk.Combobox):
                 self.tk.call("ttk::combobox::Unpost", self)
 
 
+class MultiTagCombobox(TagCombobox):
+    """标签多选下拉，保留原生 Combobox 的弹出窗口和滚动清理。"""
+
+    def __init__(self, parent, **kwargs):
+        super().__init__(parent, **kwargs)
+        self._selected_tags = []
+        self._multi_bindtag = "MultiTagCombobox"
+        self._multi_bind_ready = False
+
+    def set(self, value):
+        if isinstance(value, str):
+            values = [item for item in value.split("、") if item]
+        else:
+            values = list(value or ())
+        self._selected_tags = list(dict.fromkeys(values))
+        super().set("、".join(self._selected_tags))
+        self._sync_listbox()
+
+    def get_values(self):
+        self._sync_from_listbox()
+        return tuple(self._selected_tags)
+
+    def _prepare_dropdown(self):
+        super()._prepare_dropdown()
+        listbox = f"{self._dropdown}.f.l"
+        self.tk.call(listbox, "configure", "-selectmode", "extended")
+        if not self._multi_bind_ready:
+            tags = self.tk.splitlist(self.tk.call("bindtags", listbox))
+            self.tk.call("bindtags", listbox, (self._multi_bindtag, *tags))
+            self.tk.call("bind", self._multi_bindtag, "<ButtonRelease-1>",
+                         self.register(self._toggle_list_item))
+            self._multi_bind_ready = True
+        self._sync_listbox()
+
+    def _sync_listbox(self):
+        if self._dropdown is None:
+            return
+        listbox = f"{self._dropdown}.f.l"
+        if not self.tk.getboolean(self.tk.call("winfo", "exists", listbox)):
+            return
+        self.tk.call(listbox, "selection", "clear", 0, "end")
+        values = self.tk.splitlist(self.tk.call(listbox, "get", 0, "end"))
+        for index, value in enumerate(values):
+            if value in self._selected_tags:
+                self.tk.call(listbox, "selection", "set", index)
+
+    def _sync_from_listbox(self):
+        if self._dropdown is None:
+            return
+        listbox = f"{self._dropdown}.f.l"
+        if not self.tk.getboolean(self.tk.call("winfo", "exists", listbox)):
+            return
+        values = self.tk.splitlist(self.tk.call(listbox, "get", 0, "end"))
+        selected = self.tk.splitlist(self.tk.call(listbox, "curselection"))
+        if selected:
+            self._selected_tags = [values[int(index)] for index in selected]
+
+    def _toggle_list_item(self, event):
+        listbox = f"{self._dropdown}.f.l"
+        index = int(self.tk.call(listbox, "nearest", event.y))
+        values = self.tk.splitlist(self.tk.call(listbox, "get", 0, "end"))
+        if not 0 <= index < len(values):
+            return "break"
+        value = values[index]
+        if value in self._selected_tags:
+            self._selected_tags.remove(value)
+        else:
+            self._selected_tags.append(value)
+        self.set(self._selected_tags)
+        self.event_generate("<<MultiComboboxSelected>>")
+        return "break"
+
+
 class TagEditor(ttk.Frame):
     """标签随窗口宽度换行，输入回车或失焦时提交。"""
 

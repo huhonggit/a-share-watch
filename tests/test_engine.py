@@ -292,6 +292,18 @@ class GateTests(unittest.TestCase):
         events = self.gate.process(s, {"accumulate": [0, 0, 1, 1]}, self.enabled, 0, now(10, 4))
         self.assertEqual([e["minute"] for e in events], ["1002", "1003"])
 
+    def test_limit_up_seal_reduction_uses_live_bid_volume(self):
+        gate = AlertGate()
+        first = sample([10, 11], ["1002", "1003"])
+        first.limit_bid_volume, first.limit_ask_volume = 1000, 1000
+        gate.process(first, {"limit_up_seal_reduce": [0, 0]}, ["limit_up_seal_reduce"], 0, now())
+        latest = sample([10, 11, 11], ["1002", "1003", "1004"])
+        latest.quote_time = "20261118100430"
+        latest.limit_bid_volume, latest.limit_ask_volume = 400, 1000
+        events = gate.process(latest, {"limit_up_seal_reduce": [0, 0, 0]},
+                              ["limit_up_seal_reduce"], 0, now(10, 4))
+        self.assertEqual([event["signal"] for event in events], ["limit_up_seal_reduce"])
+
 
 class PersistenceTests(unittest.TestCase):
     def test_atomic_unicode_settings(self):

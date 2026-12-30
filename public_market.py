@@ -87,10 +87,36 @@ def parse_kline_snapshot(code, payload, now=None):
     if not any(volumes):
         raise ValueError("当日没有真实成交，不计算实时信号")
     # m1 的第八列是换手率基点，不能冒充成交额。均价另从真实累计量额补齐。
+    def order_volume(start):
+        values = []
+        for index in range(start, start + 10, 2):
+            try:
+                value = number(quote[index])
+            except (IndexError, TypeError, ValueError):
+                continue
+            if value >= 0:
+                values.append(value)
+        return math.fsum(values) if values else math.nan
+
+    def limit_order_volume(price_start, volume_start, target):
+        tolerance = max(.02, target * .002)
+        for price_index, volume_index in zip(range(price_start, price_start + 10, 2),
+                                             range(volume_start, volume_start + 10, 2)):
+            try:
+                level, volume = number(quote[price_index]), number(quote[volume_index])
+            except (IndexError, TypeError, ValueError):
+                continue
+            if volume >= 0 and abs(level - target) <= tolerance:
+                return volume
+        return math.nan
+
     return Snapshot(code, str(quote[1]), timestamp[:8], minutes[-1], closes, volumes,
                     [math.nan] * len(minutes), previous, high, low, timestamp, minutes, current,
                     source_detail="腾讯 1 分钟 K 线", opening=optional_price(quote[5]),
-                    opens=opens, highs=highs, lows=lows)
+                    opens=opens, highs=highs, lows=lows,
+                    bid_volume=order_volume(10), ask_volume=order_volume(20),
+                    limit_bid_volume=limit_order_volume(9, 10, previous * 1.1),
+                    limit_ask_volume=limit_order_volume(19, 20, previous * .9))
 
 
 def parse_averages(code, payload, date):

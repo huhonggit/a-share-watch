@@ -45,6 +45,8 @@ SIGNALS = {
     "moneybag": "分时买入",
     "support": "接近支撑", "pressure": "压 / 接近阻力",
     "support_break": "跌破支撑", "resistance_break": "突破阻力",
+    "limit_up_seal_reduce": "封涨大减", "limit_down_seal_reduce": "封跌大减",
+    "open_limit_down": "打开跌停", "open_limit_up": "打开涨停",
     **GOLDEN_EXTRA_SIGNALS,
     "golden_bull": "金牛爆起（日线）", "low_buy": "低买（日线）",
     "batch_sell": "分批出货（日线）",
@@ -535,6 +537,30 @@ class Formula:
                                for price, r in zip(c, resistance)]
         signals["support_break"] = series("support_break", calculator.expression, "LONGCROSS(支撑,C,2)")
         signals["resistance_break"] = series("resistance_break", calculator.expression, "LONGCROSS(C,阻力,2)")
+        # Price-only fallback for limit-state signals. Live order-book
+        # reductions are injected by AlertGate when the feed provides them.
+        up_limit = snapshot.previous * 1.1
+        down_limit = snapshot.previous * .9
+        closes = snapshot.closes
+        volumes = snapshot.volumes
+        at_up = [value >= up_limit * .995 for value in closes]
+        at_down = [value <= down_limit * 1.005 for value in closes]
+        limit_up_reduce, limit_down_reduce, opened_up, opened_down = [], [], [], []
+        for index, (up, down) in enumerate(zip(at_up, at_down)):
+            previous_up = at_up[index - 1] if index else False
+            previous_down = at_down[index - 1] if index else False
+            volume = volumes[index] if index < len(volumes) else math.nan
+            previous_volume = volumes[index - 1] if index else math.nan
+            reduced = (math.isfinite(volume) and math.isfinite(previous_volume)
+                       and previous_volume > 0 and volume <= previous_volume * .5)
+            limit_up_reduce.append(float(up and previous_up and reduced))
+            limit_down_reduce.append(float(down and previous_down and reduced))
+            opened_up.append(float(previous_up and not up))
+            opened_down.append(float(previous_down and not down))
+        signals["limit_up_seal_reduce"] = limit_up_reduce
+        signals["limit_down_seal_reduce"] = limit_down_reduce
+        signals["open_limit_up"] = opened_up
+        signals["open_limit_down"] = opened_down
         if self.board is not None:
             combined = self.board.calculate(snapshot)
             combined.update(signals)
@@ -564,6 +590,10 @@ class Snapshot:
     opens: list[float] | None = None
     highs: list[float] | None = None
     lows: list[float] | None = None
+    bid_volume: float = math.nan
+    ask_volume: float = math.nan
+    limit_bid_volume: float = math.nan
+    limit_ask_volume: float = math.nan
 
     @property
     def change_percent(self):
@@ -646,6 +676,22 @@ class AlertGate:
         key = snapshot.source + ":" + code + ":" + date
         minutes = snapshot.minutes or [snapshot.minute] * len(snapshot.closes)
         state = self.state.setdefault(key, {"minute": "", "last": {}})
+        # Compare only the order-book level at the corresponding price limit.
+        previous_bid = state.get("limit_bid_volume")
+        previous_ask = state.get("limit_ask_volume")
+        if math.isfinite(snapshot.limit_bid_volume) and math.isfinite(snapshot.limit_ask_volume):
+            up_limit = snapshot.previous * 1.1
+            down_limit = snapshot.previous * .9
+            if (isinstance(signals.get("limit_up_seal_reduce"), list)
+                    and snapshot.current >= up_limit * .995 and isinstance(previous_bid, (int, float))
+                    and previous_bid > 0 and snapshot.limit_bid_volume <= previous_bid * .5):
+                signals["limit_up_seal_reduce"][-1] = 1.
+            if (isinstance(signals.get("limit_down_seal_reduce"), list)
+                    and snapshot.current <= down_limit * 1.005 and isinstance(previous_ask, (int, float))
+                    and previous_ask > 0 and snapshot.limit_ask_volume <= previous_ask * .5):
+                signals["limit_down_seal_reduce"][-1] = 1.
+            state["limit_bid_volume"] = snapshot.limit_bid_volume
+            state["limit_ask_volume"] = snapshot.limit_ask_volume
         last_minute = state["minute"]
         state["minute"] = max(last_minute, snapshot.minute)
         if key not in self.baselines:

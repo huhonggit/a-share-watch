@@ -20,6 +20,10 @@ NOW = datetime(2026, 11, 18, 10, 3, 30, tzinfo=CHINA)
 def payload(code="sz000628"):
     quote = [""] * 35
     for i, value in {1: "测试股票", 2: code[2:], 3: "10.2", 4: "10", 6: "400",
+                     9: "11", 11: "10.99", 13: "10.98", 15: "10.97", 17: "10.96",
+                     19: "9", 21: "9.01", 23: "9.02", 25: "9.03", 27: "9.04",
+                     10: "100", 12: "200", 14: "300", 16: "400", 18: "500",
+                     20: "50", 22: "60", 24: "70", 26: "80", 28: "90",
                      30: "20261118100330", 33: "11", 34: "9"}.items():
         quote[i] = value
     return {"code": 0, "data": {code: {"qt": {code: quote}, "m1": [
@@ -35,6 +39,13 @@ def payload(code="sz000628"):
 
 
 class KlineTests(unittest.TestCase):
+    def test_order_book_totals_are_kept_for_limit_seal_changes(self):
+        snapshot = parse_kline_snapshot("sz000628", payload(), NOW)
+        self.assertEqual(snapshot.bid_volume, 1500)
+        self.assertEqual(snapshot.ask_volume, 350)
+        self.assertEqual(snapshot.limit_bid_volume, 100)
+        self.assertEqual(snapshot.limit_ask_volume, 50)
+
     def test_opening_is_from_daily_quote_and_change_uses_latest_quote(self):
         data = payload()
         quote = data["data"]["sz000628"]["qt"]["sz000628"]

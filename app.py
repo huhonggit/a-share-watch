@@ -55,6 +55,9 @@ from windows_shell import display_monitors, set_startup_enabled, startup_enabled
 
 WATCH_PAGE, SIGNALS_PAGE, RECORDS_PAGE, SETTINGS_PAGE = PAGE_NAMES = ("盯盘设置", "信号", "日志", "设置")
 POPUP_POSITIONS = ("右下角", "左下角", "右上角", "左上角")
+MULTI_TAG_SIGNALS = {
+    "limit_up_seal_reduce", "limit_down_seal_reduce", "open_limit_down", "open_limit_up",
+}
 
 DEFAULT_TAG = "普通"
 BOARD_TAG = "抓板"
@@ -70,7 +73,7 @@ STOCK_COLUMNS = (
 DEFAULTS = {
     "tags": list(DEFAULT_TAGS), "signal_tags": {},
     "ui_skin": DEFAULT_SKIN,
-    "settings_version": 18, "stocks": [], "signals": list(SIGNALS), "imported_formulas": [], "signal_aliases": BUILTIN_DEFAULT_SIGNAL_ALIASES,
+    "settings_version": 19, "stocks": [], "signals": list(SIGNALS), "imported_formulas": [], "signal_aliases": BUILTIN_DEFAULT_SIGNAL_ALIASES,
     "data_source": "public", "tdx_watchlist_root": "",
     "interval": 3, "cooldown": 10, "tolerance": 0.3, "duration": 8,
     "sound": True, "native": True, "speech": False,
@@ -81,6 +84,20 @@ DEFAULTS = {
     "window_size": None,
     "history_hidden_types": ["运行"],
 }
+
+
+def normalize_signal_tag_values(value, tags, *, default=DEFAULT_TAG):
+    values = [value] if isinstance(value, str) else value if isinstance(value, list) else [default]
+    result = [item for item in dict.fromkeys(values) if isinstance(item, str) and item in tags]
+    return result or [default]
+
+
+def signal_tag_text(values):
+    return "、".join(values) if values else DEFAULT_TAG
+
+
+def compact_signal_tag_values(values):
+    return values[0] if len(values) == 1 else values
 SPEECH_RATES = {"1": 0, "1.5": 4, "2": 7}
 POPUP_BATCH_SIZE = 64
 
@@ -243,6 +260,9 @@ class App:
                 aliases = self.config["signal_aliases"]
                 if aliases.get("moneybag") in ("分时买入", "钱袋子", "钱袋子（银河分时）"):
                     aliases["moneybag"] = "分时金叉"
+            if config.get("settings_version", 1) < 19 and isinstance(self.config["signals"], list):
+                self.config["signals"].extend(key for key in MULTI_TAG_SIGNALS
+                                              if key not in self.config["signals"])
             self.imports = compile_imports(self.config["imported_formulas"])
             migrate_board_tag = config.get("settings_version", 1) < 17
             tags = self.config["tags"]
@@ -254,10 +274,14 @@ class App:
             if migrate_board_tag and isinstance(signal_tags, dict):
                 signal_tags = {key: BOARD_TAG if tag == LEGACY_BOARD_TAG else tag
                                for key, tag in signal_tags.items()}
-            self.config["signal_tags"] = {
-                key: signal_tags[key] for key in self.signal_labels()
-                if key in signal_tags and signal_tags[key] in tags and signal_tags[key] != DEFAULT_TAG
-            } if isinstance(signal_tags, dict) else {}
+            self.config["signal_tags"] = {}
+            for key in self.signal_labels():
+                selected = normalize_signal_tag_values(
+                    signal_tags.get(key) if isinstance(signal_tags, dict) else None, tags)
+                if key in MULTI_TAG_SIGNALS and (not isinstance(signal_tags, dict) or key not in signal_tags):
+                    selected = [DEFAULT_TAG, BOARD_TAG]
+                if selected != [DEFAULT_TAG]:
+                    self.config["signal_tags"][key] = selected
             if isinstance(self.config["stocks"], list):
                 for stock in self.config["stocks"]:
                     if isinstance(stock, dict):
@@ -847,7 +871,11 @@ class App:
         tags = [item for item in previous["tags"] if item != tag]
         stocks = [{**stock, "tag": DEFAULT_TAG} if stock.get("tag") == tag else stock
                   for stock in previous["stocks"]]
-        signal_tags = {key: value for key, value in previous["signal_tags"].items() if value != tag}
+        signal_tags = {}
+        for key, value in previous["signal_tags"].items():
+            selected = [item for item in normalize_signal_tag_values(value, tags + [tag]) if item != tag]
+            if selected != [DEFAULT_TAG]:
+                signal_tags[key] = compact_signal_tag_values(selected)
         if not self.save_updates(tags=tags, stocks=stocks, signal_tags=signal_tags):
             return
         refresh = self.watchlist_changed(previous["stocks"])
@@ -864,7 +892,10 @@ class App:
 
     def restore_signal_tags(self):
         for key, variable in self.signal_tag_vars.items():
-            variable.set(self.config["signal_tags"].get(key, DEFAULT_TAG))
+            values = normalize_signal_tag_values(self.config["signal_tags"].get(key), self.config["tags"])
+            if key in MULTI_TAG_SIGNALS and key not in self.config["signal_tags"]:
+                values = [DEFAULT_TAG, BOARD_TAG]
+            variable.set(signal_tag_text(values))
         self.signal_table.options = tuple(self.config["tags"])
         self.signal_table.redraw()
 
@@ -952,7 +983,10 @@ class App:
                 original = original.removesuffix("（日线）")
             rows[key] = SignalRow(original, self.config["signal_aliases"].get(key, "—"), period, source, key in imported)
             self.signal_vars[key] = tk.BooleanVar(master=self.root, value=key in enabled)
-            self.signal_tag_vars[key] = tk.StringVar(master=self.root, value=self.config["signal_tags"].get(key, DEFAULT_TAG))
+            selected = normalize_signal_tag_values(self.config["signal_tags"].get(key), self.config["tags"])
+            if key in MULTI_TAG_SIGNALS and key not in self.config["signal_tags"]:
+                selected = [DEFAULT_TAG, BOARD_TAG]
+            self.signal_tag_vars[key] = tk.StringVar(master=self.root, value=signal_tag_text(selected))
         self.signal_table.set_rows(rows, self.signal_vars, self.signal_tag_vars, tuple(self.config["tags"]))
         self.sync_select_all(self.signal_all_var, self.signal_vars)
 
@@ -962,14 +996,16 @@ class App:
         self.apply_choices()
 
     def choose_signal_tag(self, key, tag):
-        self.signal_tag_vars[key].set(tag)
+        values = tag if isinstance(tag, list) else [tag]
+        self.signal_tag_vars[key].set(signal_tag_text(values))
         self.apply_choices()
 
     def update_imported_signals(self, entries, imports, enabled, *, assigned_tags=None):
         previous = self.config
         labels = set(SIGNALS).union(*(item.labels for item in imports))
-        signal_tags = {key: tag for key, tag in previous["signal_tags"].items() if key in labels}
-        signal_tags.update(assigned_tags or {})
+        signal_tags = {key: value for key, value in previous["signal_tags"].items() if key in labels}
+        signal_tags.update({key: compact_signal_tag_values(value if isinstance(value, list) else [value])
+                            for key, value in (assigned_tags or {}).items()})
         if not self.save_updates(imported_formulas=entries, signals=enabled, signal_tags=signal_tags):
             return False
         self.imports = imports
@@ -986,8 +1022,9 @@ class App:
         index = next((i for i, entry in enumerate(entries) if entry.get("preset") == "board"), len(entries))
         existing = imports[index].labels if index < len(imports) else {}
         missing = [key for key in BOARD_SIGNALS if key not in existing]
-        assigned_tags = dict.fromkeys(BOARD_SIGNALS, BOARD_TAG)
-        if not missing and all(self.config["signal_tags"].get(key) == BOARD_TAG for key in assigned_tags):
+        assigned_tags = dict.fromkeys(BOARD_SIGNALS, [BOARD_TAG])
+        if not missing and all(normalize_signal_tag_values(self.config["signal_tags"].get(key), self.config["tags"]) == [BOARD_TAG]
+                               for key in assigned_tags):
             self.status_var.set(f"抓板信号已全部导入，标签为「{BOARD_TAG}」。")
             return
         if missing:
@@ -1048,9 +1085,13 @@ class App:
                 return
 
     def signal_choices(self):
+        signal_tags = {}
+        for key, variable in self.signal_tag_vars.items():
+            values = normalize_signal_tag_values(variable.get().split("、"), self.config["tags"])
+            if values != [DEFAULT_TAG]:
+                signal_tags[key] = compact_signal_tag_values(values)
         return {"signals": [key for key, var in self.signal_vars.items() if var.get()],
-                "signal_tags": {key: var.get() for key, var in self.signal_tag_vars.items()
-                                if var.get() != DEFAULT_TAG},
+                "signal_tags": signal_tags,
                 "sound": self.sound_var.get(), "native": self.native_var.get(), "speech": self.speech_var.get()}
 
     def apply_choices(self):
@@ -1071,7 +1112,9 @@ class App:
     def signals_changed(self, previous):
         enabled = set(self.config["signals"])
         tags, old_tags = self.config["signal_tags"], previous["signal_tags"]
-        reclassified = {key for key in enabled if tags.get(key, DEFAULT_TAG) != old_tags.get(key, DEFAULT_TAG)}
+        reclassified = {key for key in enabled
+                        if normalize_signal_tag_values(tags.get(key), self.config["tags"])
+                        != normalize_signal_tag_values(old_tags.get(key), self.config["tags"])}
         changed = enabled.symmetric_difference(previous["signals"]) | reclassified
         if not changed:
             return False
@@ -1600,7 +1643,11 @@ class App:
         enabled_by_tag = {}
         signal_tags = self.config["signal_tags"]
         for key in self.config["signals"]:
-            enabled_by_tag.setdefault(signal_tags.get(key, DEFAULT_TAG), set()).add(key)
+            selected = normalize_signal_tag_values(signal_tags.get(key), self.config["tags"])
+            if key in MULTI_TAG_SIGNALS and key not in signal_tags:
+                selected = [DEFAULT_TAG, BOARD_TAG]
+            for tag in selected:
+                enabled_by_tag.setdefault(tag, set()).add(key)
         for tag, codes in groups.items():
             self.poll_group(codes, manual, frozenset(enabled_by_tag.get(tag, ())))
 
@@ -1818,8 +1865,11 @@ class App:
     def alert_is_current(self, event, generation):
         code, signal = event["code"], event["signal"]
         stock = self.stock_by_code.get(code)
+        signal_tags = normalize_signal_tag_values(self.config["signal_tags"].get(signal), self.config["tags"])
+        if signal in MULTI_TAG_SIGNALS and signal not in self.config["signal_tags"]:
+            signal_tags = [DEFAULT_TAG, BOARD_TAG]
         return (self.running and stock and stock.get("enabled", True) and signal in self.config["signals"]
-                and stock.get("tag", DEFAULT_TAG) == self.config["signal_tags"].get(signal, DEFAULT_TAG)
+                and stock.get("tag", DEFAULT_TAG) in signal_tags
                 and generation >= max(self.session_since, self.stock_since.get(code, 0), self.signal_since.get(signal, 0)))
 
     def store_alerts(self, events):

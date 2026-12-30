@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from tkinter import font, ttk
 
 from ctk_kit import tokens
-from ui_theme import colors, FONT, ElementCheckbutton, TagCombobox, checkbox_images
+from ui_theme import colors, FONT, ElementCheckbutton, MultiTagCombobox, checkbox_images
 
 
 @dataclass
@@ -28,7 +28,8 @@ class SignalTable(tk.Canvas):
         self.text_font = font.Font(root=self, font=FONT)
         self.check_images = checkbox_images(self._root(), with_text=True)
         label = ttk.Label(self, text="信号")
-        self.tag_select = TagCombobox(self, width=10, takefocus=False)
+        self.tag_select = MultiTagCombobox(self, width=10, takefocus=False)
+        self.tag_select.bind("<<MultiComboboxSelected>>", self._tag_selected)
         self.tag_select.bind("<<ComboboxSelected>>", self._tag_selected)
         self.tag_key = None
         self.tag_popdown = None
@@ -265,8 +266,7 @@ class SignalTable(tk.Canvas):
 
     def _tag_selected(self, _event):
         if self.tag_key is not None:
-            self.choose_tag(self.tag_key, self.tag_select.get())
-        self.close_tag_dropdown()
+            self.choose_tag(self.tag_key, list(self.tag_select.get_values()))
 
     def _tag_popdown_closed(self):
         # Tk 通过事件队列提交选择，等选择事件处理后再回收编辑控件。
