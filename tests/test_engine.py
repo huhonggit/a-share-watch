@@ -43,9 +43,17 @@ class CodeTests(unittest.TestCase):
             self.assertEqual(normalize_code(value), expected)
 
     def test_invalid_or_mismatched_codes(self):
-        for code in ("sz600519", "123", "000001.sh", "123456", "sh600000.sz", "600000;exit"):
+        for code in ("sz600519", "123", "000001.sh", "123456", "sh600000.sz", "600000;exit",
+                     "sz588170", "159915.SH", "520499", "519300", "508000", "58817０"):
             with self.subTest(code=code), self.assertRaises(ValueError):
                 normalize_code(code)
+
+    def test_shanghai_and_shenzhen_etf_codes(self):
+        for code, expected in (("588170", "sh588170"), ("SH588170", "sh588170"),
+                               ("588170.SH", "sh588170"), ("520520", "sh520520"),
+                               ("159915", "sz159915"), ("158001.SZ", "sz158001")):
+            with self.subTest(code=code):
+                self.assertEqual(normalize_code(code), expected)
 
 
 class FormulaTests(unittest.TestCase):

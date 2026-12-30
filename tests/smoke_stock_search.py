@@ -9,10 +9,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app import App, DEFAULTS
+from app import App, DEFAULTS, create_desktop_window
 from engine import atomic_json
+from public_market import parse_kline_snapshot
 from stock_search import Stock
 from stock_picker import StockPicker
+from test_public_market import NOW, payload
 
 
 def pump(root, condition, seconds=5):
@@ -21,6 +23,51 @@ def pump(root, condition, seconds=5):
         assert time.monotonic() < end, "股票检索界面响应超时"
         root.update()
         time.sleep(0.01)
+
+
+def smoke_etf():
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory)
+        options = dict(DEFAULTS, stocks=[], signals=[], sound=False, native=False)
+        atomic_json(path / "settings.json", options)
+        etf = Stock("sz159915", "创业板ETF易方达", "CYBETFYFD")
+        root = create_desktop_window()
+        app = App(root, path, auto_start=False)
+        try:
+            with patch("stock_search.public_search", return_value=[etf]), \
+                 patch("app.messagebox.showerror", side_effect=AssertionError("ETF 添加不应报错")):
+                pump(root, app.stocks.winfo_viewable)
+                app.code_var.set("588170")
+                app.stock_picker.submit()
+                assert app.stocks.exists("sh588170")
+                app.code_var.set("创业板ETF")
+                pump(root, lambda: app.stock_picker.results == [etf])
+                app.stock_picker.choose(0)
+                app.stock_picker.submit()
+                assert app.stocks.exists(etf.code)
+
+            def quote(code):
+                snapshot = parse_kline_snapshot(code, payload(code), NOW)
+                snapshot.name = "科创半导体ETF华夏" if code == "sh588170" else etf.name
+                return snapshot
+
+            with patch.object(app.market, "minute", side_effect=quote) as minute:
+                app.refresh_once()
+                pump(root, lambda: not app.busy)
+                assert {call.args[0] for call in minute.call_args_list} == {"sh588170", etf.code}
+            assert float(app.stocks.set("sh588170", "price")) == 10.2
+            pump(root, lambda: app.stock_names_save_timer is None)
+        finally:
+            app.close()
+
+        root = create_desktop_window()
+        app = App(root, path, auto_start=False)
+        try:
+            assert [(stock["code"], stock["name"]) for stock in app.config["stocks"]] == [
+                ("sh588170", "科创半导体ETF华夏"), (etf.code, etf.name)]
+        finally:
+            app.close()
+    print("ETF WATCHLIST SMOKE PASSED")
 
 
 def smoke():
@@ -131,3 +178,4 @@ def smoke():
 
 if __name__ == "__main__":
     smoke()
+    smoke_etf()

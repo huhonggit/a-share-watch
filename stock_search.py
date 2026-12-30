@@ -1,4 +1,4 @@
-"""A 股代码、名称和拼音首字母目录；内置目录优先，联网补充缺失记录。"""
+"""A 股及场内 ETF 的代码、名称和拼音首字母检索。"""
 from __future__ import annotations
 
 import json
@@ -13,7 +13,7 @@ from concurrent.futures import Future
 from pathlib import Path
 
 from app_paths import resource_path
-from engine import atomic_json, normalize_code
+from engine import atomic_json, is_etf_code, normalize_code
 
 MARKETS = {"sh": "沪市", "sz": "深市", "bj": "北交所"}
 
@@ -32,7 +32,7 @@ class Stock:
 def stock_record(code, name, initials=""):
     code = normalize_code(code)
     if code.startswith("bj899") or not isinstance(name, str) or not name.strip():
-        raise ValueError("不是有效的 A 股股票记录")
+        raise ValueError("不是有效的 A 股或场内 ETF 记录")
     return Stock(code, name.strip(), str(initials).strip().upper())
 
 
@@ -66,7 +66,7 @@ def read_tnf(path, market):
                 continue
             result.append(stock_record(market + code, name, initials))
         except (ValueError, UnicodeError):
-            continue  # 排除指数、基金、债券、期权及不匹配的交易所。
+            continue  # 排除指数、非 ETF 基金、债券、期权及不匹配的交易所。
     return result
 
 
@@ -109,11 +109,12 @@ def parse_public_search(text):
     stocks = {}
     for record in hint.split("^"):
         fields = record.split("~")
-        if len(fields) < 5 or fields[0] not in MARKETS or fields[4] != "GP-A":
+        if len(fields) < 5 or fields[0] not in MARKETS or fields[4] not in ("GP-A", "ETF"):
             continue
         try:
             stock = stock_record(fields[0] + fields[1], fields[2], fields[3])
-            stocks[stock.code] = stock
+            if is_etf_code(stock.code) == (fields[4] == "ETF"):
+                stocks[stock.code] = stock
         except ValueError:
             continue
     return list(stocks.values())
@@ -121,10 +122,11 @@ def parse_public_search(text):
 
 def public_search(query):
     try:
-        lookup = normalize_code(query)[2:]
+        code = normalize_code(query)
     except ValueError:
-        lookup = query.strip().casefold()
-    parameters = urllib.parse.urlencode({"q": lookup, "t": "gp"})
+        code = ""
+    lookup = code[2:] if code else query.strip().casefold()
+    parameters = urllib.parse.urlencode({"q": lookup, "t": "jj" if is_etf_code(code) else "gp"})
     request = urllib.request.Request("https://smartbox.gtimg.cn/s3/?" + parameters,
                                      headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"})
     with urllib.request.urlopen(request, timeout=3) as response:

@@ -71,6 +71,9 @@ BOARD_SIGNAL_LABEL_ALIASES["突破（分时）"] = "突破(抓板)"
 BOARD_SIGNALS = {key: BOARD_SIGNAL_LABEL_ALIASES[label] for key, label in BOARD_SIGNALS.items()}
 BUILTIN_DEFAULT_SIGNAL_ALIASES = {key: label for key, label in {**SIGNALS, **BOARD_SIGNALS}.items()
                                   if key in BUILTIN_ORIGINAL_SIGNAL_NAMES and BUILTIN_ORIGINAL_SIGNAL_NAMES[key] != label}
+# The displayed alias changed while the internal signal key and historical
+# canonical name remain stable.
+BUILTIN_DEFAULT_SIGNAL_ALIASES["moneybag"] = "分时金叉"
 SIGNAL_LABEL_ALIASES = {"庄": "分时低吸", "钱袋子（银河分时）": "分时买入", "钱袋子(银河分时)": "分时买入",
                         "主力进场（日线）": "强势突破（日线）", "主力进场(日线)": "强势突破（日线）"}
 SIGNAL_LABEL_ALIASES.update(BOARD_SIGNAL_LABEL_ALIASES)
@@ -90,17 +93,31 @@ def optional_price(value):
     return price if not isinstance(value, bool) and math.isfinite(price) and price > 0 else math.nan
 
 
+# 沪深交易所分配给场内 ETF 的代码段。520500–520999 为沪市跨境 ETF。
+ETF_CODE_PREFIXES = {
+    "sh": ("510", "511", "512", "513", "515", "516", "517", "518",
+           "5205", "5206", "5207", "5208", "5209", "526", "530", "551",
+           "560", "561", "562", "563", "565", "566", "567", "581", "587", "588", "589"),
+    "sz": ("158", "159"),
+}
+
+
+def is_etf_code(code: str) -> bool:
+    """Check a normalized exchange-prefixed code against the ETF ranges."""
+    return code[2:].startswith(ETF_CODE_PREFIXES.get(code[:2], ()))
+
+
 def normalize_code(value: str) -> str:
     value = value.strip().lower()
-    match = re.fullmatch(r"(?:(sh|sz|bj))?(\d{6})(?:\.(sh|sz|bj))?", value)
+    match = re.fullmatch(r"(?:(sh|sz|bj))?([0-9]{6})(?:\.(sh|sz|bj))?", value)
     if not match:
-        raise ValueError("请输入六位 A 股代码，例如 600519、sz000001、920001.BJ")
+        raise ValueError("请输入六位 A 股或场内 ETF 代码，例如 600519、sz000001、588170.SH")
     prefix, code, suffix = match.groups()
-    market = "sh" if code.startswith(("600", "601", "603", "605", "688", "689")) else (
-        "sz" if code.startswith(("000", "001", "002", "003", "300", "301")) else (
+    market = "sh" if code.startswith(("600", "601", "603", "605", "688", "689") + ETF_CODE_PREFIXES["sh"]) else (
+        "sz" if code.startswith(("000", "001", "002", "003", "300", "301") + ETF_CODE_PREFIXES["sz"]) else (
             "bj" if code.startswith(("4", "8", "92")) else None))
     if not market or any(x and x != market for x in (prefix, suffix)):
-        raise ValueError("股票代码或交易所不匹配，仅支持沪深北 A 股")
+        raise ValueError("代码或交易所不匹配，仅支持沪深北 A 股和沪深场内 ETF")
     return market + code
 
 

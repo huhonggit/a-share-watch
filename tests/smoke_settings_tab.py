@@ -3,9 +3,12 @@ import ctypes
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 from tkinter import ttk
+from unittest.mock import patch
 
+import ctk_kit as kit
 from ctk_kit import Card, CTkButton
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -13,7 +16,7 @@ from app import App, DEFAULTS, POPUP_POSITIONS, create_desktop_window, display_m
 from engine import atomic_json
 from smoke_sources import pump
 from smoke_tag_dropdowns import popup_ready
-from ui_theme import colors
+from ui_theme import CONTROL_RADIUS, colors
 
 
 def descendants(widget):
@@ -29,6 +32,68 @@ def check_tab_skin(app):
         selected = name == app.tabs.get()
         assert button.cget("text_color") == (colors.ON_ACCENT if selected else colors.TAB_TEXT)
         assert button.cget("fg_color") == (colors.TAB_SELECTED if selected else colors.TAB_BG)
+
+
+def check_light_buttons(app):
+    light_fill = {"#ffffff", "#fefeff", "#fcfdff"}
+    watch = {widget.cget("text") for widget in descendants(app.watch_tab)
+             if isinstance(widget, CTkButton)}
+    settings = {widget.cget("text"): widget for widget in descendants(app.settings_tab)
+                if isinstance(widget, CTkButton)}
+    assert "打开数据目录" not in watch
+    assert settings["打开数据目录"].winfo_viewable()
+    for button in (*[widget for widget in descendants(app.watch_tab) if isinstance(widget, CTkButton)],
+                   *settings.values()):
+        fill = button.cget("fg_color")
+        fills = set(fill) if isinstance(fill, (tuple, list)) else {fill}
+        assert not fills.intersection(light_fill), button.cget("text")
+
+
+def check_settings_scroll(root, app):
+    canvas = app.settings_canvas
+    scrollbar = next(child for child in app.tabs.winfo_children() if isinstance(child, ttk.Scrollbar))
+    assert canvas.yview()[1] < 1 and scrollbar.winfo_ismapped()
+    canvas.event_generate("<MouseWheel>", delta=-120)
+    root.update()
+    assert canvas.yview()[0] > 0 and not app.stocks.winfo_ismapped()
+
+    geometry = root.geometry()
+    width, height = root.maxsize()
+    root.geometry(f"{width}x{height}")
+    root.update()
+    if canvas.bbox("all")[3] <= canvas.winfo_height():
+        assert not scrollbar.winfo_ismapped()
+        assert canvas.yview() == (0.0, 1.0) and canvas.canvasy(0) == 0
+        with patch.object(canvas, "yview_scroll", wraps=canvas.yview_scroll) as scroll:
+            for delta in (-120, 120):
+                canvas.event_generate("<MouseWheel>", delta=delta)
+            root.update()
+            scroll.assert_not_called()
+
+    root.geometry(geometry)
+    root.update()
+    assert scrollbar.winfo_ismapped() and canvas.yview()[1] < 1
+
+
+def check_hidden_settings_survives_scaling(root, app):
+    app.tabs.set("盯盘设置")
+    root.update()
+    events = []
+    app.settings_canvas.bind("<Configure>", lambda _: events.append(time.monotonic()), add="+")
+    tracker = kit.ctk.ScalingTracker
+    widget_scale, window_scale = tracker.widget_scaling, tracker.window_scaling
+    try:
+        kit.ctk.set_widget_scaling(1.25)
+        kit.ctk.set_window_scaling(1.25)
+        deadline = time.monotonic() + 1
+        while time.monotonic() < deadline:
+            root.update()
+        assert len(events) < 40, f"隐藏设置页反复触发布局：{len(events)}"
+        assert not app.settings_canvas.winfo_viewable()
+    finally:
+        kit.ctk.set_widget_scaling(widget_scale)
+        kit.ctk.set_window_scaling(window_scale)
+        root.update()
 
 
 def check_page_edges(root, app):
@@ -62,6 +127,8 @@ def check_option_rows(root, menu, values):
     root.update()
     menu.open_menu()
     pump(root, lambda: menu._popup is not None and menu._popup.winfo_viewable())
+    assert menu.cget("corner_radius") == CONTROL_RADIUS
+    assert menu._popup_body.cget("corner_radius") == CONTROL_RADIUS
     assert menu._popup_body.cget("fg_color") == menu._listing.canvas.cget("bg") == colors.MENU_BG
     rows = {row.cget("text"): row for row in menu._listing.inner.winfo_children()}
     assert tuple(rows) == tuple(values)
@@ -148,20 +215,19 @@ def smoke():
 
             check_tab_skin(app)
             check_page_edges(root, app)
+            check_hidden_settings_survives_scaling(root, app)
             app.tabs._segmented_button._buttons_dict["设置"].invoke()
             root.update()
             assert app.tabs.get() == "设置"
             check_tab_skin(app)
+            check_light_buttons(app)
             check_option_rows(root, app.skin_select, ("浅色", "深色"))["浅色"].invoke()
             groups = {widget.title_label.cget("text") for widget in descendants(app.settings_tab)
                       if isinstance(widget, Card) and widget.title_label is not None}
             assert groups == {"标签设置", "提醒设置"}
             assert app.tag_editor.winfo_viewable() and app.popup_monitor_select.winfo_viewable()
             assert not app.stocks.winfo_ismapped()
-            assert app.settings_canvas.yview()[1] < 1
-            app.settings_canvas.event_generate("<MouseWheel>", delta=-120)
-            root.update()
-            assert app.settings_canvas.yview()[0] > 0 and not app.stocks.winfo_ismapped()
+            check_settings_scroll(root, app)
 
             editor = app.tag_editor
             editor.add_button.invoke()

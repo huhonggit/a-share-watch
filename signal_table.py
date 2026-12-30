@@ -3,6 +3,7 @@ import tkinter as tk
 from dataclasses import dataclass
 from tkinter import font, ttk
 
+from ctk_kit import tokens
 from ui_theme import colors, FONT, ElementCheckbutton, TagCombobox, checkbox_images
 
 
@@ -138,7 +139,7 @@ class SignalTable(tk.Canvas):
             self._button(key, "alias", starts[5], center, "编辑别名", colors.PRIMARY)
             end = starts[5] + self.button_width + 6
             if row.imported:
-                self._button(key, "delete", end, center, "删除", colors.DANGER)
+                self._button(key, "delete", end, center, "删除", tokens.COLOR_DANGER_SOFT, colors.DANGER)
             else:
                 self._text(end, center, "内置", color)
         self.configure(scrollregion=(0, 0, self.content_width, self.header_height + len(self.rows) * self.row_height))
@@ -162,13 +163,13 @@ class SignalTable(tk.Canvas):
         self.action_rows[-1].append((key, action))
         return bounds
 
-    def _button(self, key, action, x, center, label, color):
+    def _button(self, key, action, x, center, label, color, text_color=colors.ON_ACCENT):
         l, t, r, b = self._action(key, action, x, center, self.button_width, self.button_height)
         radius = 4
         self.create_polygon(l, t + radius, l + radius, t, r - radius, t, r, t + radius,
                             r, b - radius, r - radius, b, l + radius, b, l, b - radius,
                             fill=color, smooth=True)
-        self._text((l + r) / 2, center, label, colors.ON_ACCENT, anchor="center")
+        self._text((l + r) / 2, center, label, text_color, anchor="center")
 
     def _hit(self, event):
         x, y = self.canvasx(event.x), self.canvasy(event.y)

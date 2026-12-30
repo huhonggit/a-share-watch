@@ -1,4 +1,5 @@
 import json
+from io import BytesIO
 import sys
 import tempfile
 import threading
@@ -72,10 +73,24 @@ class CatalogTests(unittest.TestCase):
             self.assertEqual(search.matching_codes(""), set())
 
     def test_public_payload_unicode_deduplication_and_filter(self):
-        text = "sh~600519~贵州茅台~gzmt~GP-A^sh~600519~贵州茅台~gzmt~GP-A^hk~00700~腾讯~tx~GP^sh~510050~ETF~etf~ETF"
+        text = ("sh~600519~贵州茅台~gzmt~GP-A^sh~600519~贵州茅台~gzmt~GP-A^hk~00700~腾讯~tx~GP"
+                "^sh~588170~科创半导体ETF华夏~kcbdtetfhx~ETF^sz~588170~错市场~csc~ETF"
+                "^sh~501000~非ETF基金~fetf~LOF")
         payload = "v_hint=" + json.dumps(text) + ";"
-        self.assertEqual(parse_public_search(payload), [self.stocks[0]])
+        self.assertEqual(parse_public_search(payload),
+                         [self.stocks[0], Stock("sh588170", "科创半导体ETF华夏", "KCBDTETFHX")])
         self.assertEqual(parse_public_search('v_hint="N"'), [])
+
+    def test_exact_etf_code_search_caches_name_and_initials(self):
+        cache = self.root / "cache.json"
+        search = StockSearch(cache, catalog_path=self.bundle)
+        payload = 'v_hint="sh~588170~科创半导体ETF华夏~kcbdtetfhx~ETF"'
+        with patch("stock_search.urllib.request.urlopen", return_value=BytesIO(payload.encode("gb18030"))) as fetch:
+            rows, _ = search.search("588170.SH", "public")
+        self.assertEqual(rows, [Stock("sh588170", "科创半导体ETF华夏", "KCBDTETFHX")])
+        self.assertTrue(fetch.call_args.args[0].full_url.endswith("?q=588170&t=jj"))
+        restored = StockSearch(cache, catalog_path=self.bundle)
+        self.assertEqual(restored.lookup("KCBDTETF", "public")[0], rows)
 
     def test_public_payload_is_not_executed(self):
         with self.assertRaises(ValueError):

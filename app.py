@@ -28,8 +28,9 @@ from tkinter import filedialog, ttk
 import ctk_kit as kit
 from ctk_kit import tokens
 
-from ui_theme import (DEFAULT_SKIN, PAGE_MARGIN, SKIN_LABELS, DesktopTabs, ElementCheckbutton, TagEditor,
+from ui_theme import (DEFAULT_SKIN, PAGE_MARGIN, SKIN_LABELS, DesktopCollapsible, DesktopTabs, ElementCheckbutton, TagEditor,
                       ThemedOptionMenu, apply_theme, card_content, colors, create_desktop_window,
+                      danger_button, input_entry, primary_button, secondary_button,
                       dialogs as messagebox)
 
 from engine import (AlertGate, BOARD_SIGNALS, BUILTIN_DEFAULT_SIGNAL_ALIASES, BUILTIN_ORIGINAL_SIGNAL_NAMES, Formula, SIGNALS, atomic_json, canonical_signal_label, china_now,
@@ -69,7 +70,7 @@ STOCK_COLUMNS = (
 DEFAULTS = {
     "tags": list(DEFAULT_TAGS), "signal_tags": {},
     "ui_skin": DEFAULT_SKIN,
-    "settings_version": 17, "stocks": [], "signals": list(SIGNALS), "imported_formulas": [], "signal_aliases": BUILTIN_DEFAULT_SIGNAL_ALIASES,
+    "settings_version": 18, "stocks": [], "signals": list(SIGNALS), "imported_formulas": [], "signal_aliases": BUILTIN_DEFAULT_SIGNAL_ALIASES,
     "data_source": "public", "tdx_watchlist_root": "",
     "interval": 3, "cooldown": 10, "tolerance": 0.3, "duration": 8,
     "sound": True, "native": True, "speech": False,
@@ -238,6 +239,10 @@ class App:
                                              if isinstance(value, str) and value.strip()} if isinstance(aliases, dict) else {}
             if config.get("settings_version", 1) < 14:
                 self.config["signal_aliases"] = {**BUILTIN_DEFAULT_SIGNAL_ALIASES, **self.config["signal_aliases"]}
+            if config.get("settings_version", 1) < 18:
+                aliases = self.config["signal_aliases"]
+                if aliases.get("moneybag") in ("分时买入", "钱袋子", "钱袋子（银河分时）"):
+                    aliases["moneybag"] = "分时金叉"
             self.imports = compile_imports(self.config["imported_formulas"])
             migrate_board_tag = config.get("settings_version", 1) < 17
             tags = self.config["tags"]
@@ -424,10 +429,9 @@ class App:
         )
         actions = ttk.Frame(self.watch_tab, padding=(0, 8), style="Page.TFrame")
         actions.pack(side="bottom", fill="x")
-        self.start_button = kit.PrimaryButton(actions, "开始盯盘", self.toggle_monitoring, width=108, height=36)
+        self.start_button = primary_button(actions, "开始盯盘", self.toggle_monitoring, width=108, height=36)
         self.start_button.pack(side="left")
-        kit.SecondaryButton(actions, "刷新行情", self.refresh_once, width=98, height=34).pack(side="left", padx=6)
-        kit.SecondaryButton(actions, "打开数据目录", self.open_data_dir, width=114, height=34).pack(side="right")
+        secondary_button(actions, "刷新行情", self.refresh_once, width=98, height=34).pack(side="left", padx=6)
         ttk.Label(self.watch_tab, textvariable=self.status_var, foreground=colors.REGULAR,
                   wraplength=1020).pack(side="bottom", fill="x", pady=(4, 0))
         body = ttk.Frame(self.watch_tab, padding=(0, 12), style="Page.TFrame")
@@ -451,16 +455,16 @@ class App:
                                         self.pick_stock, self.add_stock, self.clear_picked_name)
         self.stock_picker.pack(side="left", padx=6)
         ttk.Label(stock_fields, text="备注名称（可选）").pack(side="left")
-        kit.CTkEntry(stock_fields, textvariable=self.name_var, width=105).pack(side="left", padx=6)
-        kit.PrimaryButton(stock_actions, "添加", self.add_stock, width=72, height=34).pack(side="left", padx=3)
-        kit.SecondaryButton(stock_actions, "编辑", self.edit_stock, width=72, height=34).pack(side="left", padx=3)
-        kit.SecondaryButton(stock_actions, "启用 / 暂停", self.toggle_stock, width=94, height=34).pack(side="left", padx=3)
-        kit.DangerButton(stock_actions, "删除", self.remove_stock, width=72, height=34).pack(side="left", padx=3)
+        input_entry(stock_fields, textvariable=self.name_var, width=190, height=34).pack(side="left", padx=6)
+        primary_button(stock_actions, "添加", self.add_stock, width=72, height=34).pack(side="left", padx=3)
+        secondary_button(stock_actions, "编辑", self.edit_stock, width=72, height=34).pack(side="left", padx=3)
+        secondary_button(stock_actions, "启用 / 暂停", self.toggle_stock, width=94, height=34).pack(side="left", padx=3)
+        danger_button(stock_actions, "删除", self.remove_stock, width=72, height=34).pack(side="left", padx=3)
+        secondary_button(stock_actions, "导入通达信自选", self.import_tdx_watchlist,
+                        width=135, height=34).pack(side="left", padx=(9, 3))
+        secondary_button(stock_actions, "设置通达信目录", self.configure_tdx_watchlist,
+                        width=135, height=34).pack(side="left", padx=3)
         self.place_control_groups(toolbar, stock_fields, stock_actions)
-        import_bar = ttk.Frame(group)
-        import_bar.pack(fill="x", pady=(0, 8))
-        kit.SecondaryButton(import_bar, "导入通达信自选", self.import_tdx_watchlist, width=135, height=34).pack(side="left")
-        kit.SecondaryButton(import_bar, "设置通达信目录", self.configure_tdx_watchlist, width=135, height=34).pack(side="left", padx=6)
         columns = tuple(key for key, _, _ in STOCK_COLUMNS)
         table = ttk.Frame(group)
         table.pack(fill="both", expand=True)
@@ -487,7 +491,8 @@ class App:
             canvas = self.settings_canvas if page == SETTINGS_PAGE else None
             if page == RECORDS_PAGE and str(event.widget).startswith(str(self.history_filter_canvas)):
                 canvas = self.history_filter_canvas
-            if canvas is not None and not isinstance(event.widget, (ttk.Treeview, ttk.Combobox, ttk.Spinbox)):
+            if (canvas is not None and canvas.yview() != (0.0, 1.0)
+                    and not isinstance(event.widget, (ttk.Treeview, ttk.Combobox, ttk.Spinbox))):
                 canvas.yview_scroll(-int(event.delta / 120), "units")
 
         root.bind("<MouseWheel>", scroll_body, add="+")
@@ -498,17 +503,17 @@ class App:
         history_search.pack(fill="x", pady=(0, 8))
         ttk.Label(history_search, text="股票搜索").pack(side="left")
         self.history_search_var = tk.StringVar()
-        self.history_search_entry = kit.CTkEntry(history_search, textvariable=self.history_search_var, width=185)
+        self.history_search_entry = input_entry(history_search, textvariable=self.history_search_var, width=185)
         self.history_search_entry.pack(side="left", padx=8)
         self.history_search_entry.bind("<Return>", lambda _: self.apply_history_stock_filter())
         self.history_search_entry.bind("<Escape>", lambda _: self.clear_history_stock_filter())
-        self.history_search_button = kit.PrimaryButton(history_search, "搜索", self.apply_history_stock_filter, width=72, height=34)
+        self.history_search_button = primary_button(history_search, "搜索", self.apply_history_stock_filter, width=72, height=34)
         self.history_search_button.pack(side="left")
-        self.history_search_clear = kit.SecondaryButton(history_search, "清空", self.clear_history_stock_filter, width=72, height=34)
+        self.history_search_clear = secondary_button(history_search, "清空", self.clear_history_stock_filter, width=72, height=34)
         self.history_search_clear.pack(side="left", padx=6)
         ttk.Label(history_search, text="代码 / 名称 / 首字母", foreground=colors.MUTED).pack(side="left", padx=6)
-        self.history_filters = kit.Collapsible(history, collapsed_text="信号类型筛选", expanded_text="信号类型筛选",
-                                               button_height=28)
+        self.history_filters = DesktopCollapsible(history, collapsed_text="信号类型筛选",
+                                                  expanded_text="信号类型筛选", button_height=28)
         self.history_filters.button.configure(text_color=colors.TEXT)
         self.history_filters.pack(fill="x", pady=(0, 8))
         filter_header = ttk.Frame(self.history_filters.body, padding=(6, 0))
@@ -526,7 +531,7 @@ class App:
         self.history_filter_vars, self.history_filter_checks = {}, {}
         for label in dict.fromkeys([*self.signal_labels().values(), "运行", *self.config["history_hidden_types"], *self.history_store.signal_types()]):
             self.add_history_filter(label)
-        self.history_more = kit.SecondaryButton(history, "加载更早记录", self.load_more_history, width=118, height=34)
+        self.history_more = secondary_button(history, "加载更早记录", self.load_more_history, width=118, height=34)
         self.history_more.pack(side="bottom", anchor="e", pady=(6, 0))
         self.history = BorderedTreeview(history, columns=("time", "stock", "signal", "detail"), show="headings", height=5)
         for key, title, width in (("time", "时间", 227), ("stock", "股票", 213), ("signal", "信号", 165), ("detail", "内容", 555)):
@@ -544,24 +549,43 @@ class App:
         area = ttk.Frame(page, style="Page.TFrame")
         area.pack(fill="both", expand=True)
         canvas = tk.Canvas(area, highlightthickness=0, bg=colors.BG, height=height)
+        if scrollbar_parent is not None:
+            margin = round(PAGE_MARGIN * getattr(self.root, "_get_window_scaling", lambda: 1.0)())
+            initial_width = max(1, self.initial_size[0] - 2 * margin)
+            canvas.configure(width=initial_width)
         scrollbar = ttk.Scrollbar(scrollbar_parent or area, orient="vertical", command=canvas.yview)
         if scrollbar_parent is None:
             scrollbar.pack(side="right", fill="y")
+            canvas.configure(yscrollcommand=scrollbar.set)
         else:
-            # The page scrollbar sits in the outer margin so the cards keep the header's width.
-            scrollbar.place(in_=area, relx=1, relheight=1)
+            def update_scrollbar(first, last):
+                scrollbar.set(first, last)
+                if not canvas.winfo_viewable():
+                    return
+                overflow = float(first) > 0 or float(last) < 1
+                placed = bool(scrollbar.winfo_manager())
+                if overflow and not placed:
+                    # Place it in the margin so overflow never changes the cards' width.
+                    scrollbar.place(in_=area, relx=1, relheight=1)
+                elif not overflow and placed:
+                    scrollbar.place_forget()
+
+            canvas.configure(yscrollcommand=update_scrollbar)
+            canvas.bind("<Map>", lambda _: update_scrollbar(*canvas.yview()), add="+")
         canvas.pack(side="left", fill="both", expand=True)
-        canvas.configure(yscrollcommand=scrollbar.set)
         body = ttk.Frame(canvas, padding=padding, style="Page.TFrame")
-        window = canvas.create_window((0, 0), window=body, anchor="nw")
+        # A hidden page must not derive its width from wrapping children.
+        window_width = canvas.winfo_reqwidth() if scrollbar_parent is None else initial_width
+        window = canvas.create_window((0, 0), window=body, anchor="nw", width=window_width)
         self.fit_scrolling_frame(canvas, window, body)
         return canvas, body
 
     def build_settings_page(self):
         actions = ttk.Frame(self.settings_tab, padding=(0, 8), style="Page.TFrame")
         actions.pack(side="bottom", fill="x")
-        kit.PrimaryButton(actions, "保存设置", self.save_settings, width=98, height=34).pack(side="left")
-        kit.SecondaryButton(actions, "测试弹窗", self.test_popup, width=98, height=34).pack(side="left", padx=6)
+        primary_button(actions, "保存设置", self.save_settings, width=98, height=34).pack(side="left", padx=6)
+        secondary_button(actions, "测试弹窗", self.test_popup, width=98, height=34).pack(side="left", padx=6)
+        secondary_button(actions, "打开数据目录", self.open_data_dir, width=114, height=34).pack(side="left", padx=6)
         ttk.Label(self.settings_tab, textvariable=self.status_var, foreground=colors.REGULAR,
                   wraplength=1020).pack(side="bottom", fill="x", pady=(4, 0))
         self.settings_canvas, body = self.build_scroll_page(self.settings_tab, scrollbar_parent=self.tabs)
@@ -614,7 +638,7 @@ class App:
             var = tk.StringVar(value=str(self.config[field]))
             self.setting_vars[field] = var
             widget = (ttk.Spinbox(timing, textvariable=var, width=width, from_=1, to=3600)
-                      if field == "interval" else kit.CTkEntry(timing, textvariable=var, width=10 * width + 14, height=32))
+                      if field == "interval" else input_entry(timing, textvariable=var, width=10 * width + 14, height=32))
             widget.pack(side="left", padx=(0, 14))
         ttk.Label(placement, text="弹窗位置").pack(side="left", padx=(0, 5))
         self.popup_position_var = tk.StringVar(value=self.config["popup_position"])
@@ -647,14 +671,17 @@ class App:
         left.grid(row=0, column=0, sticky="w")
         right.grid(row=0, column=1, sticky="w")
 
-        def resize(event):
-            inline = event.width >= left.winfo_reqwidth() + right.winfo_reqwidth()
+        def resize(_event):
+            if not container.winfo_viewable():
+                return
+            inline = container.winfo_width() >= left.winfo_reqwidth() + right.winfo_reqwidth()
             row = 0 if inline else 1
             if right.grid_info()["row"] != row:
                 right.grid_configure(row=row, column=1 if inline else 0,
                                      columnspan=1 if inline else 2, pady=0 if inline else (6, 0))
 
         container.bind("<Configure>", resize)
+        container.bind("<Map>", resize, add="+")
 
     def hold_resize(self):
         if self.resize_redraw and self.resize_redraw.dragging():
@@ -777,17 +804,29 @@ class App:
     @staticmethod
     def on_width_change(widget, layout):
         width = None
-        def resized(event):
+        def resized(_event):
             nonlocal width
-            if event.width != width:
-                width = event.width
+            if not widget.winfo_viewable():
+                return
+            actual_width = widget.winfo_width()
+            if actual_width > 1 and actual_width != width:
+                width = actual_width
                 layout(width)
 
         widget.bind("<Configure>", resized, add="+")
+        widget.bind("<Map>", resized, add="+")
 
     def fit_scrolling_frame(self, canvas, item, frame):
         self.on_width_change(canvas, lambda width: canvas.itemconfigure(item, width=width))
-        frame.bind("<Configure>", lambda _: canvas.configure(scrollregion=canvas.bbox(item)))
+        def update_region(_event):
+            if canvas.winfo_viewable():
+                bounds = canvas.bbox(item)
+                if bounds and canvas.cget("scrollregion") != " ".join(map(str, bounds)):
+                    canvas.configure(scrollregion=bounds)
+
+        frame.bind("<Configure>", update_region, add="+")
+        frame.bind("<Map>", update_region, add="+")
+        canvas.bind("<Map>", update_region, add="+")
 
     def checkbox(self, parent, text, variable, command=None):
         return ElementCheckbutton(parent, text=text, variable=variable,
@@ -871,9 +910,9 @@ class App:
         imports = ttk.Frame(toolbar, style="Page.TFrame")
         imports.pack(side="right")
         for label, period in (("导入日线", "daily"), ("导入分时", "minute")):
-            kit.SecondaryButton(imports, label, lambda period=period: self.import_signal_file(period), width=90, height=34).pack(
+            secondary_button(imports, label, lambda period=period: self.import_signal_file(period), width=90, height=34).pack(
                 side="left", padx=(6, 0))
-        self.board_import_button = kit.SecondaryButton(imports, "导入抓板信号", self.import_board_signals, width=114, height=34)
+        self.board_import_button = secondary_button(imports, "导入抓板信号", self.import_board_signals, width=114, height=34)
         self.board_import_button.pack(side="left", padx=(6, 0))
         area = card_content(self.signals_tab, "", fill="both", expand=True, pady=(0, 10))
         self.signal_table = SignalTable(area, self.toggle_signal, self.choose_signal_tag,
@@ -2125,7 +2164,7 @@ class App:
         def dismiss():
             self.dismiss_popup(popup)
 
-        button = kit.PrimaryButton(popup, "知道了", dismiss, width=100, height=34)
+        button = primary_button(popup, "知道了", dismiss, width=100, height=34)
         button.pack(side="bottom", anchor="e", padx=16, pady=(0, 14))
         popup.protocol("WM_DELETE_WINDOW", dismiss)
         width = round(450 * 1.15)

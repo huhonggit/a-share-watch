@@ -5,8 +5,17 @@ import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from tkinter import ttk
 
+import ctk_kit as kit
 from engine import normalize_code
-from ui_theme import colors
+from ui_theme import CONTROL_RADIUS, colors
+
+
+class StockEntry(kit.CTkEntry):
+    """Expose the composite entry as the focused widget like ttk.Entry does."""
+
+    def focus_get(self):
+        focused = super().focus_get()
+        return self if focused is getattr(self, "_entry", None) else focused
 
 
 class StockPicker(ttk.Frame):
@@ -21,7 +30,8 @@ class StockPicker(ttk.Frame):
         self.closed, self.filling = False, False
         self.queue = queue.Queue()
         self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="stock-search")
-        self.entry = ttk.Entry(self, textvariable=variable, width=21)
+        self.entry = StockEntry(self, textvariable=variable, width=190, height=34,
+                                corner_radius=CONTROL_RADIUS)
         self.entry.pack(fill="x", expand=True)
         self.entry.bind("<Down>", lambda _: self.move(1))
         self.entry.bind("<Up>", lambda _: self.move(-1))

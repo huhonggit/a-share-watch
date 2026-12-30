@@ -10,6 +10,7 @@ from ctk_kit.core.win32 import clear_window_alpha
 
 DEFAULT_SKIN = "light"
 PAGE_MARGIN = 12
+CONTROL_RADIUS = 4
 SKIN_LABELS = {"light": "浅色", "dark": "深色"}
 _DARK_SKIN = kit.theming.current_palette()
 _LIGHT_OVERRIDES = {
@@ -34,9 +35,9 @@ _LIGHT_OVERRIDES = {
     "COLOR_SOFT_HOVER": "#ecf5ff",
     "COLOR_SEGMENT_BUTTON": "#317fd3",
     "COLOR_HOVER_FAINT": "#f0f5fb",
-    "COLOR_DANGER": "#d93025",
-    "COLOR_DANGER_SOFT": "#fef0f0",
-    "COLOR_DANGER_SOFT_HOVER": "#fce2e2",
+    "COLOR_DANGER": "#a51f2b",
+    "COLOR_DANGER_SOFT": "#f7d0d5",
+    "COLOR_DANGER_SOFT_HOVER": "#f1bec5",
     "COLOR_SUCCESS": "#008542",
     "COLOR_WARNING": "#946200",
     "COLOR_SCROLLBAR": "#bec8d5",
@@ -45,6 +46,14 @@ _LIGHT_OVERRIDES = {
 # Kit reassigns live colors by their previous value, so aliases must move together.
 _light_by_dark = {_DARK_SKIN[name]: value for name, value in _LIGHT_OVERRIDES.items()}
 _LIGHT_SKIN = {name: _light_by_dark.get(value, value) for name, value in _DARK_SKIN.items()}
+# Kit's input and secondary button share a dark token. Use appearance pairs for
+# buttons so a light input can stay white while button fills remain distinct.
+_SECONDARY_BUTTON_STYLE = {
+    "fg_color": ("#cee0f7", _DARK_SKIN["COLOR_SOFT"]),
+    "hover_color": ("#b6d1f2", _DARK_SKIN["COLOR_SOFT_HOVER"]),
+    "border_color": ("#6f94bf", _DARK_SKIN["COLOR_SOFT"]),
+    "text_color": ("#203e65", _DARK_SKIN["COLOR_TEXT"]),
+}
 _COLOR_ROLES = {
     "BG": "COLOR_BG",
     "SURFACE": "COLOR_CARD",
@@ -124,11 +133,42 @@ def create_desktop_window():
                          remember_geometry=False, remember_theme=False, fg_color=colors.BG)
 
 
+def secondary_button(parent, text, command, **kwargs):
+    button = kit.SecondaryButton(parent, text, command, border_width=1, **kwargs)
+    button.configure(**_SECONDARY_BUTTON_STYLE, corner_radius=CONTROL_RADIUS)
+    return button
+
+
+def primary_button(parent, text, command, **kwargs):
+    button = kit.PrimaryButton(parent, text, command, radius=CONTROL_RADIUS, **kwargs)
+    button.configure(corner_radius=CONTROL_RADIUS)
+    return button
+
+
+def danger_button(parent, text, command, **kwargs):
+    button = kit.DangerButton(parent, text, command, **kwargs)
+    button.configure(corner_radius=CONTROL_RADIUS)
+    return button
+
+
+def input_entry(parent, **kwargs):
+    return kit.CTkEntry(parent, corner_radius=CONTROL_RADIUS, **kwargs)
+
+
+class DesktopCollapsible(kit.Collapsible):
+    def __init__(self, parent, **kwargs):
+        super().__init__(parent, **kwargs)
+        self.header.configure(fg_color=_SECONDARY_BUTTON_STYLE["fg_color"])
+        self.button.configure(**_SECONDARY_BUTTON_STYLE, border_width=1, corner_radius=CONTROL_RADIUS,
+                              bg_color=_SECONDARY_BUTTON_STYLE["fg_color"])
+
+
 class DesktopTabs(kit.Tabs):
     """Switch both clicked and programmatic tabs without keeping an old page mapped."""
 
     def __init__(self, master, **kwargs):
         super().__init__(master, anchor="nw", **kwargs)
+        self._segmented_button.configure(corner_radius=CONTROL_RADIUS)
         self._segmented_button.configure(font=("Microsoft YaHei UI", 13, "bold"))
         for button in self._segmented_button._buttons_dict.values():
             button.configure(width=90)
@@ -176,11 +216,12 @@ class ThemedOptionMenu(kit.CTkOptionMenu):
 
     def apply_skin(self):
         self.configure(fg_color=colors.INPUT, text_color=colors.TEXT,
+                       corner_radius=CONTROL_RADIUS,
                        dropdown_fg_color=colors.MENU_BG, dropdown_hover_color=colors.MENU_HOVER,
                        dropdown_text_color=colors.TEXT, dropdown_font=("Microsoft YaHei UI", 13))
 
     def _build_rows(self, listing):
-        listing.master.configure(fg_color=colors.MENU_BG)
+        listing.master.configure(fg_color=colors.MENU_BG, corner_radius=CONTROL_RADIUS)
         for widget in (listing, listing.canvas, listing.inner):
             widget.configure(bg=colors.MENU_BG)
         super()._build_rows(listing)
@@ -363,6 +404,8 @@ class TagEditor(ttk.Frame):
         self.entry.bind("<FocusOut>", self.finish_input)
         self.entry.bind("<Escape>", lambda _: self.cancel_input())
         self.bind("<Configure>", self.layout_tags)
+        self.bind("<Map>", self.layout_tags, add="+")
+        self.configure(height=self.add_button.winfo_reqheight())
         self.set_tags(tags)
 
     def set_tags(self, tags):
@@ -379,7 +422,11 @@ class TagEditor(ttk.Frame):
         self.after_idle(self.layout_tags)
 
     def layout_tags(self, _=None):
+        if not self.winfo_viewable():
+            return
         width = self.winfo_width()
+        if width <= 1:
+            return
         editor = self.entry if self.editing else self.add_button
         controls = (*self.chips.values(), self.add_button, self.entry)
         item_width = min(width, max(widget.winfo_reqwidth() for widget in controls))
@@ -390,7 +437,9 @@ class TagEditor(ttk.Frame):
                 x, y = 0, y + item_height + 6
             widget.place(x=x, y=y, width=item_width, height=item_height)
             x += item_width + 8
-        self.configure(height=y + item_height)
+        height = y + item_height
+        if int(self.cget("height")) != height:
+            self.configure(height=height)
 
     def show_input(self):
         self.editing = True
@@ -521,13 +570,22 @@ def _style_native(root, stock_row_height, skin):
     style.configure("TLabel", background=colors.SURFACE, foreground=colors.REGULAR)
     style.configure("TLabelframe", background=colors.SURFACE, bordercolor=colors.LINE, relief="solid", borderwidth=1)
     style.configure("TLabelframe.Label", background=colors.SURFACE, foreground=colors.TEXT, font=(*FONT, "bold"))
-    _button_style(root, style, "TButton", [(colors.SURFACE, colors.BORDER), (colors.PRIMARY_LIGHT, colors.BORDER),
-                  (colors.SURFACE, colors.PRIMARY_HOVER), (colors.PRIMARY_LIGHT, colors.PRIMARY), (colors.SURFACE, colors.LINE)])
+    if skin == "light":
+        button_bg = _SECONDARY_BUTTON_STYLE["fg_color"][0]
+        button_hover = _SECONDARY_BUTTON_STYLE["hover_color"][0]
+        button_border = _SECONDARY_BUTTON_STYLE["border_color"][0]
+        button_text = _SECONDARY_BUTTON_STYLE["text_color"][0]
+    else:
+        button_bg, button_hover, button_border, button_text = (
+            colors.SURFACE, colors.PRIMARY_LIGHT, colors.BORDER, colors.REGULAR)
+    _button_style(root, style, "TButton", [(button_bg, button_border), (button_hover, button_border),
+                  (button_bg, colors.PRIMARY_HOVER), (button_hover, colors.PRIMARY), (button_bg, colors.LINE)])
+    accent_disabled = button_bg if skin == "light" else tokens.COLOR_SOFT
     _button_style(root, style, "Accent.TButton", [(colors.PRIMARY, colors.PRIMARY), (colors.PRIMARY_HOVER, colors.PRIMARY_HOVER),
-                  (colors.PRIMARY_HOVER, colors.PRIMARY_HOVER), (colors.PRIMARY_HOVER, colors.PRIMARY), (tokens.COLOR_SOFT, tokens.COLOR_SOFT)])
+                  (colors.PRIMARY_HOVER, colors.PRIMARY_HOVER), (colors.PRIMARY_HOVER, colors.PRIMARY), (accent_disabled, accent_disabled)])
     _button_style(root, style, "Danger.TButton", [(tokens.COLOR_DANGER_SOFT, colors.DANGER), (tokens.COLOR_DANGER_SOFT_HOVER, tokens.COLOR_DANGER_SOFT_HOVER),
                   (tokens.COLOR_DANGER_SOFT, tokens.COLOR_DANGER_SOFT), (tokens.COLOR_DANGER_SOFT_HOVER, colors.DANGER), (tokens.COLOR_DANGER_SOFT, tokens.COLOR_DANGER_SOFT)])
-    style.configure("TButton", padding=(16, 8), foreground=colors.REGULAR, background=colors.SURFACE, anchor="center")
+    style.configure("TButton", padding=(16, 8), foreground=button_text, background=button_bg, anchor="center")
     style.map("TButton", foreground=[("disabled", colors.DISABLED), ("pressed", colors.TEXT),
                                       ("active", colors.TEXT), ("focus", colors.TEXT)])
     style.configure("Accent.TButton", background=colors.PRIMARY, foreground=colors.ON_ACCENT)
@@ -536,11 +594,15 @@ def _style_native(root, stock_row_height, skin):
     style.map("Danger.TButton", foreground=[("disabled", colors.DISABLED), ("!disabled", colors.DANGER)])
     style.configure("Compact.Danger.TButton", padding=(8, 3), width=0)
     style.configure("Compact.Accent.TButton", padding=(8, 3), width=0)
-    _button_style(root, style, "TagClose.TButton", [(colors.PRIMARY_LIGHT, colors.PRIMARY_LIGHT), (colors.PRIMARY, colors.PRIMARY),
-                  (colors.PRIMARY_HOVER, colors.PRIMARY_HOVER), (colors.PRIMARY, colors.PRIMARY), (colors.PRIMARY_LIGHT, colors.PRIMARY_LIGHT)])
+    tag_button_bg = button_bg if skin == "light" else colors.PRIMARY_LIGHT
+    _button_style(root, style, "TagClose.TButton", [(tag_button_bg, tag_button_bg), (colors.PRIMARY, colors.PRIMARY),
+                  (colors.PRIMARY_HOVER, colors.PRIMARY_HOVER), (colors.PRIMARY, colors.PRIMARY), (tag_button_bg, tag_button_bg)])
     style.configure("TagClose.TButton", padding=(3, 0), width=0)
     style.map("TagClose.TButton", foreground=[("active", colors.ON_ACCENT), ("focus", colors.ON_ACCENT), ("!disabled", colors.TEXT)])
-    style.configure("TagAdd.TButton", padding=(8, 4), width=0)
+    style.configure("TagAdd.TButton", padding=(8, 4), width=0,
+                    background=button_bg, foreground=button_text)
+    style.map("TagAdd.TButton", background=[("active", button_hover), ("pressed", button_hover)],
+              foreground=[("disabled", colors.DISABLED), ("!disabled", button_text)])
     style.configure("Tag.TFrame", background=colors.PRIMARY_LIGHT, borderwidth=1, relief="solid", bordercolor=colors.LINE,
                     lightcolor=colors.LINE, darkcolor=colors.LINE)
     style.configure("Tag.TLabel", background=colors.PRIMARY_LIGHT, foreground=colors.TEXT)
